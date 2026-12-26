@@ -54,10 +54,6 @@
 
 <img src="./docs/assets/section-arch.svg" width="100%" alt="02 Modular Kernel and Engine Stack" />
 
-<p align="center">
-  <img src="./docs/assets/architecture-diagram.svg" width="100%" alt="Antigravity Studio Architecture" />
-</p>
-
 | Module | Core Responsibility |
 | :--- | :--- |
 | `:app` | Jetpack Compose Studio UI (`Mission`, `Code & Git`, `Terminal`, `Browser`, `Artifacts`) |
@@ -118,25 +114,6 @@
 <img src="./docs/assets/section-build.svg" width="100%" alt="04 Build, Rust JNI and Releases" />
 
 **Prerequisites:** JDK 21 · Android SDK (`compileSdk 36`, `minSdk 26`, `targetSdk 36`) · Android NDK `28.0.13004108` · Rust (`aarch64`/`armv7`/`x86_64`/`i686` targets for JNI rebuilds)
-
-```bash
-# 1. Optional: Rebuild Rust PTY shared libraries (16 KB page-aligned)
-sh ./terminal-engine/scripts/build_rust_android.sh
-
-# 2. Format, run all unit tests, and assemble debug APK
-./gradlew ktfmtCheck testDebugUnitTest :app:assembleDebug
-```
-
-```bash
-# 3. Signed Release APK (supply keystore via env vars, never commit keystores)
-export ANTIGRAVITY_KEYSTORE_PATH=/path/to/release.jks
-export ANTIGRAVITY_KEYSTORE_PASSWORD=your_store_password
-export ANTIGRAVITY_KEY_ALIAS=your_alias
-export ANTIGRAVITY_KEY_PASSWORD=your_key_password
-
-./gradlew :app:assembleRelease
-# Output: app/build/outputs/apk/release/app-release.apk
-```
 
 <br />
 
