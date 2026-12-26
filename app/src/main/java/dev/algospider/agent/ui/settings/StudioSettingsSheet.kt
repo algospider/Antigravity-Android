@@ -338,6 +338,28 @@ private fun ProvidersAndModelsTab(
         }
     }
 
+    if (!modelFetchStatus.isNullOrBlank()) {
+        val isErrorStatus =
+            modelFetchStatus.startsWith("Fetch failed", ignoreCase = true) ||
+                modelFetchStatus.contains("returned 0 models", ignoreCase = true)
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = if (isErrorStatus) colors.error.copy(alpha = 0.14f) else colors.accentMuted,
+            border =
+                BorderStroke(
+                    1.dp,
+                    if (isErrorStatus) colors.error.copy(alpha = 0.5f) else colors.accent.copy(alpha = 0.4f),
+                ),
+        ) {
+            Text(
+                text = modelFetchStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.foreground,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -565,28 +587,6 @@ private fun ProvidersAndModelsTab(
                     }
                 }
             }
-        }
-    }
-
-    if (!modelFetchStatus.isNullOrBlank()) {
-        val isErrorStatus =
-            modelFetchStatus.startsWith("Fetch failed", ignoreCase = true) ||
-                modelFetchStatus.contains("returned 0 models", ignoreCase = true)
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = if (isErrorStatus) colors.error.copy(alpha = 0.14f) else colors.accentMuted,
-            border =
-                BorderStroke(
-                    1.dp,
-                    if (isErrorStatus) colors.error.copy(alpha = 0.5f) else colors.accent.copy(alpha = 0.4f),
-                ),
-        ) {
-            Text(
-                text = modelFetchStatus,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.foreground,
-                modifier = Modifier.padding(10.dp),
-            )
         }
     }
 

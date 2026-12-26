@@ -50,7 +50,10 @@ class WorkspacePreviewServer(private val workspaceRootProvider: () -> File) {
                 if (index.isFile) target = index
             }
             if (!target.exists() || !target.isFile) {
-                return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "404 Not Found: $relative")
+                val safeRel = relative.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                val notFoundHtml =
+                    """<!doctype html><html><body style="margin:0;padding:24px;background:#0e1117;color:#e2e8f0;font-family:sans-serif"><h3 style="margin:0 0 8px">404 Not Found: $safeRel</h3><p style="margin:0;color:#94a3b8">No static file at <code>$safeRel</code>. For framework dev servers (Next.js/Vite), use <code>start_server</code> and open its localhost URL.</p></body></html>"""
+                return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/html; charset=utf-8", notFoundHtml)
             }
             return newChunkedResponse(
                 Response.Status.OK,

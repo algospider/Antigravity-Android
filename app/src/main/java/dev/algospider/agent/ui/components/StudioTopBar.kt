@@ -82,21 +82,6 @@ fun StudioTopBar(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    if (runningMissionsCount > 0) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = colors.success.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
-                            onClick = onOpenMissionControl,
-                        ) {
-                            Text(
-                                text = "$runningMissionsCount running",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                color = colors.success,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
 
                     if (needsYouCount > 0) {
                         Box(

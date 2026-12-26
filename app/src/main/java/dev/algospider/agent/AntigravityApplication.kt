@@ -30,7 +30,11 @@ class AntigravityApplication : Application() {
 
     class StudioGraph(app: Application) {
         val httpClient: OkHttpClient =
-            OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(5, TimeUnit.MINUTES).build()
+            OkHttpClient.Builder()
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
+                .build()
 
         val configStore = StudioConfigStore(app)
         val workspaceStore = WorkspaceStore(app)

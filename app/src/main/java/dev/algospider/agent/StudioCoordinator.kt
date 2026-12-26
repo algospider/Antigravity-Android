@@ -969,12 +969,24 @@ class StudioCoordinator(
                 if (fetched.isEmpty()) {
                     _modelFetchStatus.value = "${normalizedSetting.name} returned 0 models."
                 } else {
+                    val sortedFetched =
+                        fetched.sortedWith(
+                            compareByDescending<Model> { isLikelyChatModelId(it.modelId) }
+                                .thenBy { it.modelId.lowercase() }
+                        )
+                    var activeUnlistedId: String? = null
                     configStore.update { cfg ->
                         val isActiveProvider = cfg.activeProviderId == normalizedSetting.id.toString()
+                        val inLiveList = sortedFetched.any { it.modelId.equals(cfg.activeModelId, ignoreCase = true) }
+                        if (isActiveProvider && cfg.activeModelId.isNotBlank() && !inLiveList) {
+                            activeUnlistedId = cfg.activeModelId
+                        }
                         val preservedActive =
                             if (isActiveProvider && cfg.activeModelId.isNotBlank()) {
                                 val existingModel =
-                                    fetched.firstOrNull { it.modelId.equals(cfg.activeModelId, ignoreCase = true) }
+                                    sortedFetched.firstOrNull {
+                                        it.modelId.equals(cfg.activeModelId, ignoreCase = true)
+                                    }
                                 existingModel
                                     ?: Model(
                                         modelId = cfg.activeModelId,
@@ -987,11 +999,11 @@ class StudioCoordinator(
                         val mergedFetched =
                             if (
                                 preservedActive != null &&
-                                    fetched.none { it.modelId.equals(preservedActive.modelId, ignoreCase = true) }
+                                    sortedFetched.none { it.modelId.equals(preservedActive.modelId, ignoreCase = true) }
                             ) {
-                                listOf(preservedActive) + fetched
+                                listOf(preservedActive) + sortedFetched
                             } else {
-                                fetched
+                                sortedFetched
                             }
                         val updated =
                             cfg.providers.map { p ->
@@ -1009,7 +1021,12 @@ class StudioCoordinator(
                             }
                         cfg.copy(providers = updated, activeModelId = nextActiveModel)
                     }
-                    _modelFetchStatus.value = "Loaded ${fetched.size} live models from ${normalizedSetting.name}"
+                    _modelFetchStatus.value = buildString {
+                        append("Loaded ${sortedFetched.size} live models from ${normalizedSetting.name}")
+                        if (activeUnlistedId != null) {
+                            append(" ('${activeUnlistedId}' not listed by endpoint — tap a fetched model chip below)")
+                        }
+                    }
                 }
             }
             .onFailure { err ->
@@ -1071,6 +1088,27 @@ class StudioCoordinator(
             refreshWorkspaceData()
             _toastBanner.value = "Created skill $cleanSlug"
         }
+    }
+
+    private fun isLikelyChatModelId(modelId: String): Boolean {
+        val low = modelId.lowercase()
+        val nonChatMarkers =
+            listOf(
+                "embed",
+                "retriever",
+                "rerank",
+                "nvclip",
+                "safety-guard",
+                "nemoguard",
+                "detector",
+                "synthetic",
+                "calibration",
+                "gliner",
+                "whisper",
+                "tts",
+                "asr",
+            )
+        return nonChatMarkers.none { it in low }
     }
 
     fun clearToastBanner() {

@@ -3,10 +3,13 @@ package dev.algospider.agent.browser
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -16,7 +19,6 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,6 +58,8 @@ class BrowserSessionController(context: Context, val previewServer: WorkspacePre
 
     private val _state = MutableStateFlow(BrowserUiState())
     val state: StateFlow<BrowserUiState> = _state.asStateFlow()
+    @Volatile private var pendingLoad: CompletableDeferred<String?>? = null
+    @Volatile private var pendingLoadTargetUrl: String? = null
 
     val hostContainer: FrameLayout by lazy {
         FrameLayout(appContext).apply {
@@ -115,6 +119,34 @@ class BrowserSessionController(context: Context, val previewServer: WorkspacePre
                                 canGoBack = view?.canGoBack() == true,
                                 canGoForward = view?.canGoForward() == true,
                             )
+                        val expected = pendingLoadTargetUrl
+                        if (expected == null || (url != null && url != "about:blank") || expected == "about:blank") {
+                            pendingLoad?.complete(null)
+                        }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        val desc =
+                            error?.description?.toString()?.ifBlank { "error code ${error.errorCode}" }
+                                ?: "network error"
+                        appendConsole("ERROR", "Page load error: $desc (${request.url})", "webview", 0)
+                        _state.value = _state.value.copy(isLoading = false)
+                        pendingLoad?.complete(desc)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?,
+                    ) {
+                        if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 500) {
+                            appendConsole("ERROR", "HTTP ${errorResponse?.statusCode} for ${request.url}", "webview", 0)
+                        }
                     }
                 }
             webChromeClient =
@@ -189,6 +221,19 @@ class BrowserSessionController(context: Context, val previewServer: WorkspacePre
             )
     }
 
+    private fun ensureWebViewReadyForHeadlessOps() {
+        // When user stays on Mission tab, Compose hasn't attached hostContainer yet; give WebView non-zero bounds
+        // and resume Chromium timers so agent navigation/JS checks don't stall on an unmeasured 0x0 view.
+        if (webView.width == 0 || webView.height == 0) {
+            val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+            webView.measure(wSpec, hSpec)
+            webView.layout(0, 0, 1080, 1920)
+        }
+        webView.onResume()
+        webView.resumeTimers()
+    }
+
     suspend fun agentNavigate(rawUrl: String): String =
         withContext(Dispatchers.Main) {
             if (_state.value.userPausedAgent) {
@@ -199,11 +244,19 @@ class BrowserSessionController(context: Context, val previewServer: WorkspacePre
             if (!BrowserUrlPolicy.isAllowedNavigation(normalized)) {
                 return@withContext "error: blocked unsafe URL '$rawUrl' (only http/https/about:blank allowed)"
             }
+            ensureWebViewReadyForHeadlessOps()
+            val loadSignal = CompletableDeferred<String?>()
+            pendingLoadTargetUrl = normalized
+            pendingLoad = loadSignal
+            _state.value = _state.value.copy(isLoading = true, progress = 0)
             webView.loadUrl(normalized)
-            delay(350)
-            repeat(24) {
-                if (!_state.value.isLoading || _state.value.userPausedAgent) return@repeat
-                delay(150)
+            val loadErr = withTimeoutOrNull(12_000L) { loadSignal.await() }
+            if (pendingLoad === loadSignal) {
+                pendingLoad = null
+                pendingLoadTargetUrl = null
+            }
+            if (!loadErr.isNullOrBlank()) {
+                return@withContext "error: Failed to load $normalized ($loadErr)"
             }
             "Navigated to ${_state.value.currentUrl} (title: ${_state.value.title})"
         }
@@ -214,6 +267,7 @@ class BrowserSessionController(context: Context, val previewServer: WorkspacePre
                 return@withContext "PAUSED: User took control of browser. Wait until user taps Resume Agent."
             }
             allowAgentControl(actionLabel)
+            ensureWebViewReadyForHeadlessOps()
             val resultDeferred = CompletableDeferred<String>()
             webView.evaluateJavascript(script) { value -> resultDeferred.complete(value ?: "null") }
             withTimeoutOrNull(8000L) { resultDeferred.await() } ?: "error: javascript evaluation timed out"
