@@ -1,0 +1,20 @@
+[package]
+name = "antigravity-pty-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Android native Rust PTY and subprocess manager modeled on LocalDesktop"
+
+[lib]
+name = "antigravity_pty_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21.1"
+libc = "0.2"
+rustix = { version = "0.38", features = ["fs", "process", "pty", "termios"] }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1

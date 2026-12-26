@@ -1,0 +1,1119 @@
+package dev.antigravity.mobile.kernel
+
+import dev.antigravity.mobile.browser.BrowserSessionController
+import dev.antigravity.mobile.kernel.agent.AgentSession
+import dev.antigravity.mobile.kernel.agent.AgentSessionEvent
+import dev.antigravity.mobile.kernel.agents.AgentRegistry
+import dev.antigravity.mobile.kernel.agents.LocalAgentDefinition
+import dev.antigravity.mobile.kernel.agents.LocalAgentExecutor
+import dev.antigravity.mobile.kernel.confirmation.ConfirmationDecision
+import dev.antigravity.mobile.kernel.confirmation.ConfirmationOutcome
+import dev.antigravity.mobile.kernel.confirmation.ConfirmationUiDetails
+import dev.antigravity.mobile.kernel.confirmation.MessageBus
+import dev.antigravity.mobile.kernel.context.ChatCompressionService
+import dev.antigravity.mobile.kernel.context.ContextArchive
+import dev.antigravity.mobile.kernel.context.HistoryPart
+import dev.antigravity.mobile.kernel.context.MemoryContextManager
+import dev.antigravity.mobile.kernel.context.ToolOutputMaskingService
+import dev.antigravity.mobile.kernel.context.ToolOutputSpillService
+import dev.antigravity.mobile.kernel.core.GeminiChat
+import dev.antigravity.mobile.kernel.core.GeminiClient
+import dev.antigravity.mobile.kernel.fs.FileObservationTracker
+import dev.antigravity.mobile.kernel.policy.ApprovalMode
+import dev.antigravity.mobile.kernel.policy.PolicyEngine
+import dev.antigravity.mobile.kernel.policy.PolicyRule
+import dev.antigravity.mobile.kernel.policy.TurnOrigin
+import dev.antigravity.mobile.kernel.services.ChatRecordingService
+import dev.antigravity.mobile.kernel.services.HookSystem
+import dev.antigravity.mobile.kernel.services.InjectionService
+import dev.antigravity.mobile.kernel.services.InjectionSource
+import dev.antigravity.mobile.kernel.services.LoopDetectionService
+import dev.antigravity.mobile.kernel.services.ModelRouterService
+import dev.antigravity.mobile.kernel.services.NextSpeakerChecker
+import dev.antigravity.mobile.kernel.services.TopicState
+import dev.antigravity.mobile.kernel.services.TrackerService
+import dev.antigravity.mobile.kernel.skills.SkillDefinition
+import dev.antigravity.mobile.kernel.skills.SkillManager
+import dev.antigravity.mobile.kernel.tools.CoreToolRegistrar
+import dev.antigravity.mobile.kernel.tools.ToolExecutionContext
+import dev.antigravity.mobile.kernel.tools.ToolRegistry
+import dev.antigravity.mobile.llm.core.BaseLlmClient
+import dev.antigravity.mobile.llm.core.ReasoningLevel
+import dev.antigravity.mobile.llm.models.UIMessagePart
+import dev.antigravity.mobile.llm.providers.Model
+import dev.antigravity.mobile.llm.providers.Provider
+import dev.antigravity.mobile.llm.providers.ProviderSetting
+import dev.antigravity.mobile.mcp.DynamicMcpClient
+import dev.antigravity.mobile.terminal.runtime.TerminalRuntime
+import dev.antigravity.mobile.workspace.GitEngine
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class AgentRunConfig(
+    val providerSetting: ProviderSetting,
+    val model: Model,
+    val mode: AgentMode,
+    val autonomyPolicy: AutonomyPolicy,
+    val enabledGroups: Set<ToolCapabilityGroup>,
+    val thinkingMode: AgentThinkingMode,
+    val maxSteps: Int = 24,
+    val approvalModeOverride: ApprovalMode? = null,
+    val fallbackProviderSetting: ProviderSetting? = null,
+    val fallbackModel: Model? = null,
+    val enableNextSpeakerCheck: Boolean = true,
+    val enableLoopDetection: Boolean = true,
+    val autoCompressThresholdRatio: Float = 0.55f,
+    val customPolicyRules: List<PolicyRule> = emptyList(),
+) {
+    fun effectiveApprovalMode(): ApprovalMode =
+        approvalModeOverride
+            ?: if (mode == AgentMode.PLANNING && autonomyPolicy == AutonomyPolicy.ASK_MUTATIONS) {
+                ApprovalMode.DEFAULT
+            } else {
+                autonomyPolicy.toApprovalMode(mode)
+            }
+}
+
+/**
+ * Unified Antigravity Mobile Agent Kernel powered by the full Gemini CLI TypeScript-to-Kotlin core (`AgentSession`,
+ * `GeminiClient`, `GeminiChat`, `Scheduler`, `PolicyEngine`, `MessageBus`, `LoopDetectionService`,
+ * `ChatCompressionService`, `ToolOutputMaskingService`, `NextSpeakerChecker`, `InjectionService`, `LocalAgentExecutor`)
+ * plus Andee (`ContextArchive`, `HistoryTrim`, `TurnGuards`, prefix-cache envelope) and DSH (before/after deliverable
+ * grounding) enhancements.
+ */
+class DynamicAgentKernel(
+    private val providerResolver: (ProviderSetting) -> Provider<ProviderSetting>,
+    private val missionRepo: MissionRepository,
+    private val toolHub: DynamicToolHub,
+    private val workspaceRootProvider: () -> File,
+    private val gitEngine: GitEngine,
+    private val shellBridge: ShellBridge,
+    private val browserBridge: BrowserBridge,
+    private val mcpBridge: McpBridge,
+) {
+    constructor(
+        providerResolver: (ProviderSetting) -> Provider<ProviderSetting>,
+        missionRepo: MissionRepository,
+        toolHub: DynamicToolHub,
+        workspaceRootProvider: () -> File,
+        gitEngine: GitEngine,
+        terminalRuntime: TerminalRuntime,
+        browserController: BrowserSessionController,
+        mcpClient: DynamicMcpClient,
+    ) : this(
+        providerResolver = providerResolver,
+        missionRepo = missionRepo,
+        toolHub = toolHub,
+        workspaceRootProvider = workspaceRootProvider,
+        gitEngine = gitEngine,
+        shellBridge = terminalRuntime.asShellBridge(),
+        browserBridge = browserController.asBrowserBridge(),
+        mcpBridge = mcpClient.asMcpBridge(),
+    )
+
+    private class MissionRuntime(
+        val policyEngine: PolicyEngine,
+        val messageBus: MessageBus,
+        val injectionService: InjectionService,
+        val memoryManager: MemoryContextManager,
+        val contextArchive: ContextArchive,
+        val recordingService: ChatRecordingService,
+        val topicState: TopicState,
+        val trackerService: TrackerService,
+        val skillManager: SkillManager,
+        val agentRegistry: AgentRegistry,
+        val hookSystem: HookSystem,
+        val fileObservationTracker: FileObservationTracker,
+        val spillService: ToolOutputSpillService,
+        var modelRouter: ModelRouterService,
+        var chat: GeminiChat,
+        var client: GeminiClient,
+        var session: AgentSession,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val runtimes = ConcurrentHashMap<String, MissionRuntime>()
+    private val gateToMission = ConcurrentHashMap<String, String>()
+
+    private val _needsYouGates = MutableStateFlow<List<NeedsYouGate>>(emptyList())
+    val needsYouGates: StateFlow<List<NeedsYouGate>> = _needsYouGates.asStateFlow()
+
+    val missions: StateFlow<List<MissionRecord>> = missionRepo.missions
+
+    private val stateRoot: File
+        get() = File(missionRepo.rootDir, "kernel-state").apply { mkdirs() }
+
+    private val globalMemoryDir: File
+        get() = File(stateRoot, "global").apply { mkdirs() }
+
+    fun startTurn(
+        missionId: String,
+        promptText: String,
+        attachments: List<ContextAttachment>,
+        extraParts: List<UIMessagePart>,
+        config: AgentRunConfig,
+    ) {
+        val current = missionRepo.getMission(missionId) ?: return
+        val trimmed = promptText.trim()
+        if (trimmed.isEmpty()) return
+
+        // If already running, treat new composer input as live USER_STEERING instead of aborting work!
+        if (runningJobs[missionId]?.isActive == true && trimmed != "/compress") {
+            scope.launch { steerMission(missionId, trimmed) }
+            return
+        }
+
+        runningJobs[missionId]?.cancel()
+
+        val job =
+            scope.launch {
+                val runtime = ensureRuntime(missionId, config, current)
+                val attachmentLabels = attachments.map { it.label }
+
+                // Direct `/compress` slash action execution without a wasteful chat turn.
+                if (trimmed == "/compress") {
+                    compressMissionInternal(missionId, runtime)
+                    return@launch
+                }
+
+                val expandedPrompt = DynamicContextAssembler.expandSlashPrompt(trimmed)
+                val attachmentsContext =
+                    DynamicContextAssembler.buildAttachmentsContextBlock(
+                        workspaceRoot = workspaceRootProvider(),
+                        attachments = attachments,
+                        gitEngine = gitEngine,
+                        shellBridge = shellBridge,
+                        browserState = browserBridge.state,
+                    )
+                val mediaParts =
+                    extraParts.mapNotNull { part ->
+                        when (part) {
+                            is UIMessagePart.Image -> HistoryPart.InlineMedia("image/png", part.url)
+                            is UIMessagePart.Audio -> HistoryPart.InlineMedia("audio/mp3", part.url)
+                            is UIMessagePart.Document -> HistoryPart.InlineMedia(part.mime, part.url, part.fileName)
+                            else -> null
+                        }
+                    }
+
+                val userEntry =
+                    TimelineEntry.PromptEntry(
+                        id = UUID.randomUUID().toString(),
+                        text = trimmed,
+                        attachmentLabels = attachmentLabels,
+                        mode = config.mode,
+                    )
+                val initialTitle = if (current.title == "New Mission") trimmed.take(42) else current.title
+                val startStatus =
+                    if (runtime.policyEngine.approvalMode == ApprovalMode.PLAN) "Planning..." else "Thinking..."
+
+                missionRepo.upsert(
+                    current.copy(
+                        title = initialTitle,
+                        mode = config.mode,
+                        approvalMode = runtime.policyEngine.approvalMode,
+                        isRunning = true,
+                        statusLabel = startStatus,
+                        modelDisplayName = config.model.displayName,
+                        updatedAt = System.currentTimeMillis(),
+                        timeline = current.timeline + userEntry,
+                    )
+                )
+
+                val toolCtx = buildToolExecutionContext(missionId, runtime)
+                val reasoningId = UUID.randomUUID().toString()
+                val narrativeId = UUID.randomUUID().toString()
+                val reasoningBuf = StringBuilder()
+                val narrativeBuf = StringBuilder()
+                val turnStartMs = System.currentTimeMillis()
+                var reasoningAdded = false
+                var narrativeAdded = false
+
+                val collectorJob: Job? = null
+                try {
+                    val todosSummary =
+                        missionRepo.getMission(missionId)?.tasks.orEmpty().joinToString("\n") {
+                            "- [${it.state.name.lowercase()}] ${it.title}"
+                        }
+                    val reasoningLevel =
+                        when (config.thinkingMode) {
+                            AgentThinkingMode.OFF -> ReasoningLevel.OFF
+                            AgentThinkingMode.AUTO -> ReasoningLevel.AUTO
+                            AgentThinkingMode.MEDIUM -> ReasoningLevel.MEDIUM
+                            AgentThinkingMode.HIGH -> ReasoningLevel.HIGH
+                        }
+                    val excluded = computeExcludedTools(config.enabledGroups)
+                    runtime.session.runPrompt(
+                        prompt = expandedPrompt,
+                        attachmentsSummary = attachmentsContext,
+                        mediaParts = mediaParts,
+                        activeTodosSummary = todosSummary,
+                        reasoningLevel = reasoningLevel,
+                        enableTopicNarration = config.mode != AgentMode.FAST,
+                        excludedTools = excluded,
+                        toolContext = toolCtx,
+                        onEvent = { ev ->
+                            handleSessionEvent(
+                                missionId = missionId,
+                                ev = ev,
+                                reasoningId = reasoningId,
+                                narrativeId = narrativeId,
+                                reasoningBuf = reasoningBuf,
+                                narrativeBuf = narrativeBuf,
+                                turnStartMs = turnStartMs,
+                                markReasoningAdded = {
+                                    val was = reasoningAdded
+                                    reasoningAdded = true
+                                    was
+                                },
+                                markNarrativeAdded = {
+                                    val was = narrativeAdded
+                                    narrativeAdded = true
+                                    was
+                                },
+                            )
+                        },
+                    )
+                } catch (_: CancellationException) {
+                    appendTimeline(missionId, TimelineEntry.ErrorEntry(UUID.randomUUID().toString(), "Stopped by user"))
+                    updateMission(missionId) {
+                        it.copy(isRunning = false, statusLabel = "Stopped", updatedAt = System.currentTimeMillis())
+                    }
+                } catch (t: Throwable) {
+                    val errText = t.message ?: t::class.simpleName ?: "Unknown error"
+                    appendTimeline(missionId, TimelineEntry.ErrorEntry(UUID.randomUUID().toString(), errText))
+                    updateMission(missionId) {
+                        it.copy(isRunning = false, statusLabel = "Error", updatedAt = System.currentTimeMillis())
+                    }
+                } finally {
+                    collectorJob?.cancel()
+                    finalizeStreamingEntries(missionId, reasoningId, narrativeId, turnStartMs)
+                    clearMissionGates(missionId)
+                }
+            }
+        runningJobs[missionId] = job
+    }
+
+    suspend fun steerMission(missionId: String, text: String) {
+        val runtime = runtimes[missionId] ?: return
+        runtime.session.steer(text, InjectionSource.USER_STEERING)
+        appendTimeline(missionId, TimelineEntry.SteeringEntry(id = UUID.randomUUID().toString(), text = text))
+    }
+
+    suspend fun compressMissionContext(missionId: String): Boolean {
+        val runtime = runtimes[missionId] ?: return false
+        return compressMissionInternal(missionId, runtime)
+    }
+
+    fun setMissionApprovalMode(missionId: String, mode: ApprovalMode) {
+        runtimes[missionId]?.session?.setApprovalMode(mode)
+        updateMission(missionId) { it.copy(approvalMode = mode, updatedAt = System.currentTimeMillis()) }
+    }
+
+    fun stopMission(missionId: String) {
+        runningJobs.remove(missionId)?.cancel()
+        runtimes[missionId]?.messageBus?.cancelAllPending("Mission stopped by user")
+        clearMissionGates(missionId)
+        updateMission(missionId) {
+            it.copy(isRunning = false, statusLabel = "Stopped", updatedAt = System.currentTimeMillis())
+        }
+    }
+
+    fun submitDecision(gateId: String, decision: ApprovalDecision) {
+        val missionId = gateToMission.remove(gateId)
+        val removedGate = _needsYouGates.value.firstOrNull { it.gateId == gateId }
+        _needsYouGates.update { list -> list.filterNot { it.gateId == gateId } }
+
+        if (missionId != null && decision is ApprovalDecision.Answer) {
+            updateMission(missionId) { mission ->
+                mission.copy(
+                    timeline =
+                        mission.timeline.map { entry ->
+                            if (entry is TimelineEntry.QuestionGateEntry && entry.gateId == gateId) {
+                                entry.copy(answerText = decision.text)
+                            } else {
+                                entry
+                            }
+                        }
+                )
+            }
+        } else if (missionId != null && removedGate is NeedsYouGate.UserQuestion && decision is ApprovalDecision.Deny) {
+            updateMission(missionId) { mission ->
+                mission.copy(
+                    timeline =
+                        mission.timeline.map { entry ->
+                            if (entry is TimelineEntry.QuestionGateEntry && entry.gateId == gateId) {
+                                entry.copy(answerText = "Dismissed")
+                            } else {
+                                entry
+                            }
+                        }
+                )
+            }
+        }
+
+        val mapped =
+            when (decision) {
+                ApprovalDecision.ApproveOnce -> ConfirmationDecision(ConfirmationOutcome.PROCEED_ONCE)
+                ApprovalDecision.ApproveForMission -> ConfirmationDecision(ConfirmationOutcome.PROCEED_ALWAYS_SESSION)
+                ApprovalDecision.ApproveAndSaveRule -> ConfirmationDecision(ConfirmationOutcome.PROCEED_ALWAYS_AND_SAVE)
+                ApprovalDecision.ApproveMcpServer -> ConfirmationDecision(ConfirmationOutcome.PROCEED_ALWAYS_MCP_SERVER)
+                is ApprovalDecision.ApprovePlan ->
+                    ConfirmationDecision(ConfirmationOutcome.PROCEED_ONCE, targetApprovalMode = decision.targetMode)
+                is ApprovalDecision.ModifyAndApprove ->
+                    ConfirmationDecision(
+                        ConfirmationOutcome.MODIFY_WITH_PAYLOAD,
+                        modifiedPayload = decision.modifiedPayload,
+                    )
+                is ApprovalDecision.Answer ->
+                    ConfirmationDecision(ConfirmationOutcome.PROCEED_ONCE, modifiedPayload = decision.text)
+                is ApprovalDecision.Deny -> ConfirmationDecision(ConfirmationOutcome.CANCEL, reason = decision.reason)
+            }
+
+        if (missionId != null) {
+            runtimes[missionId]?.session?.submitConfirmation(gateId, mapped)
+        }
+    }
+
+    fun listSavedPolicies(): List<PolicyRule> =
+        PolicyEngine(persistentRulesFile = File(stateRoot, "policies.json")).listRules()
+
+    fun removeSavedPolicy(ruleId: String): Boolean {
+        val removed = PolicyEngine(persistentRulesFile = File(stateRoot, "policies.json")).removeRule(ruleId)
+        runtimes.values.forEach { it.policyEngine.removeRule(ruleId) }
+        return removed
+    }
+
+    fun inspectSkills(): List<SkillDefinition> = SkillManager(workspaceRootProvider, globalMemoryDir).discoverSkills()
+
+    fun inspectSubagents(approvalMode: ApprovalMode = ApprovalMode.DEFAULT): List<LocalAgentDefinition> =
+        AgentRegistry(workspaceRootProvider, globalMemoryDir).refresh(approvalMode)
+
+    private suspend fun compressMissionInternal(missionId: String, runtime: MissionRuntime): Boolean {
+        updateMission(missionId) { it.copy(statusLabel = "Compressing history...") }
+        val res = runtime.session.compressNow(force = true)
+        if (res.status == ChatCompressionService.CompressionStatus.COMPRESSED) {
+            appendTimeline(
+                missionId,
+                TimelineEntry.ContextCompressedEntry(
+                    id = UUID.randomUUID().toString(),
+                    beforeTokens = res.originalTokenCount,
+                    afterTokens = res.newTokenCount,
+                    archivedTurns = runtime.contextArchive.readAll().size,
+                ),
+            )
+            updateMission(missionId) {
+                it.copy(
+                    statusLabel = "Compressed",
+                    estimatedContextTokens = res.newTokenCount,
+                    isRunning = runningJobs[missionId]?.isActive == true,
+                )
+            }
+            return true
+        }
+        updateMission(missionId) { it.copy(statusLabel = "Idle", isRunning = runningJobs[missionId]?.isActive == true) }
+        return false
+    }
+
+    private fun ensureRuntime(missionId: String, config: AgentRunConfig, missionRecord: MissionRecord): MissionRuntime {
+        val existing = runtimes[missionId]
+        val router =
+            ModelRouterService(
+                primaryProvider = config.providerSetting,
+                primaryModel = config.model,
+                fallbackProvider = config.fallbackProviderSetting,
+                fallbackModel = config.fallbackModel,
+            )
+        if (existing != null) {
+            existing.modelRouter = router
+            existing.policyEngine.setApprovalMode(config.effectiveApprovalMode())
+            config.customPolicyRules.forEach { existing.policyEngine.addRule(it, persist = false) }
+            val registry = buildToolRegistry(existing)
+            existing.chat =
+                GeminiChat(
+                    providerResolver = providerResolver,
+                    modelRouter = router,
+                    recordingService = existing.recordingService,
+                    initialHistory = existing.chat.getHistory(curated = false),
+                )
+            existing.client = buildGeminiClient(existing, registry, router, config, missionId)
+            existing.session =
+                AgentSession(
+                    missionId,
+                    existing.client,
+                    existing.policyEngine,
+                    existing.messageBus,
+                    existing.injectionService,
+                )
+            return existing
+        }
+
+        val plansDir = File(stateRoot, "plans/$missionId")
+        val policyEngine =
+            PolicyEngine(
+                initialMode = config.effectiveApprovalMode(),
+                persistentRulesFile = File(stateRoot, "policies.json"),
+                plansDirProvider = { plansDir },
+                initialRules = config.customPolicyRules,
+            )
+        val messageBus = MessageBus(policyEngine = policyEngine, turnOrigin = TurnOrigin.USER)
+        val injectionService = InjectionService()
+        val memoryManager =
+            MemoryContextManager(
+                workspaceRootProvider = workspaceRootProvider,
+                globalConfigDir = globalMemoryDir,
+                privateMemoryDir = File(stateRoot, "memory/$missionId"),
+            )
+        val contextArchive = ContextArchive(File(stateRoot, "archives/$missionId.jsonl"))
+        val recordingService = ChatRecordingService(File(stateRoot, "sessions/$missionId.jsonl"))
+        val topicState = TopicState(missionRecord.activeTopicTitle, missionRecord.activeTopicIntent)
+        val trackerService = TrackerService(File(stateRoot, "tracker/$missionId"))
+        val skillManager = SkillManager(workspaceRootProvider, globalMemoryDir).apply { discoverSkills() }
+        val agentRegistry =
+            AgentRegistry(workspaceRootProvider, globalMemoryDir).apply { refresh(policyEngine.approvalMode) }
+        val hookSystem = HookSystem()
+        val fileObservationTracker = FileObservationTracker()
+        val spillService = ToolOutputSpillService(File(stateRoot, "spills/$missionId"))
+
+        val (recoveredTurns, recoveredMeta) = recordingService.loadRecoveredSession()
+        val chat =
+            GeminiChat(
+                providerResolver = providerResolver,
+                modelRouter = router,
+                recordingService = recordingService,
+                initialHistory = recoveredTurns,
+            )
+
+        val placeholderRegistry = ToolRegistry()
+        val placeholderClient =
+            buildGeminiClient(
+                policyEngine = policyEngine,
+                memoryManager = memoryManager,
+                contextArchive = contextArchive,
+                recordingService = recordingService,
+                topicState = topicState,
+                agentRegistry = agentRegistry,
+                hookSystem = hookSystem,
+                chat = chat,
+                toolRegistry = placeholderRegistry,
+                modelRouter = router,
+                injectionService = injectionService,
+                missionId = missionId,
+                config = config,
+            )
+        val runtime =
+            MissionRuntime(
+                policyEngine = policyEngine,
+                messageBus = messageBus,
+                injectionService = injectionService,
+                memoryManager = memoryManager,
+                contextArchive = contextArchive,
+                recordingService = recordingService,
+                topicState = topicState,
+                trackerService = trackerService,
+                skillManager = skillManager,
+                agentRegistry = agentRegistry,
+                hookSystem = hookSystem,
+                fileObservationTracker = fileObservationTracker,
+                spillService = spillService,
+                modelRouter = router,
+                chat = chat,
+                client = placeholderClient,
+                session = AgentSession(missionId, placeholderClient, policyEngine, messageBus, injectionService),
+            )
+
+        val registry = buildToolRegistry(runtime)
+        val realClient = buildGeminiClient(runtime, registry, router, config, missionId)
+        recoveredMeta?.approvedPlanPath?.let { realClient.updateApprovedPlanPath(it) }
+        runtime.client = realClient
+        runtime.session = AgentSession(missionId, realClient, policyEngine, messageBus, injectionService)
+        runtimes[missionId] = runtime
+        return runtime
+    }
+
+    private fun buildToolRegistry(runtime: MissionRuntime): ToolRegistry {
+        lateinit var registry: ToolRegistry
+        val mcpByServer =
+            mcpBridge
+                .getDiscoveredTools()
+                .groupBy { it.serverName }
+                .entries
+                .map { (server, descriptors) ->
+                    val rawTools = mcpBridge.buildLlmTools()
+                    val matched = rawTools.filter { tool -> descriptors.any { it.exposedName == tool.name } }
+                    server to matched
+                }
+        registry =
+            CoreToolRegistrar.buildDefaultRegistry(
+                agentRegistry = runtime.agentRegistry,
+                executorFactory = { LocalAgentExecutor(providerResolver, registry, runtime.modelRouter) },
+                mcpServerToolsByServer = mcpByServer,
+            )
+        return registry
+    }
+
+    private fun buildGeminiClient(
+        runtime: MissionRuntime,
+        registry: ToolRegistry,
+        router: ModelRouterService,
+        config: AgentRunConfig,
+        missionId: String,
+    ): GeminiClient =
+        buildGeminiClient(
+            policyEngine = runtime.policyEngine,
+            memoryManager = runtime.memoryManager,
+            contextArchive = runtime.contextArchive,
+            recordingService = runtime.recordingService,
+            topicState = runtime.topicState,
+            agentRegistry = runtime.agentRegistry,
+            hookSystem = runtime.hookSystem,
+            chat = runtime.chat,
+            toolRegistry = registry,
+            modelRouter = router,
+            injectionService = runtime.injectionService,
+            missionId = missionId,
+            config = config,
+        )
+
+    private fun buildGeminiClient(
+        policyEngine: PolicyEngine,
+        memoryManager: MemoryContextManager,
+        contextArchive: ContextArchive,
+        recordingService: ChatRecordingService,
+        topicState: TopicState,
+        agentRegistry: AgentRegistry,
+        hookSystem: HookSystem,
+        chat: GeminiChat,
+        toolRegistry: ToolRegistry,
+        modelRouter: ModelRouterService,
+        injectionService: InjectionService,
+        missionId: String,
+        config: AgentRunConfig,
+    ): GeminiClient {
+        val baseLlm = BaseLlmClient(providerResolver)
+        return GeminiClient(
+            chat = chat,
+            toolRegistry = toolRegistry,
+            policyEngine = policyEngine,
+            modelRouter = modelRouter,
+            baseLlmClient = baseLlm,
+            memoryManager = memoryManager,
+            contextArchive = contextArchive,
+            maskingService = ToolOutputMaskingService(File(stateRoot, "masked/${missionId.ifBlank { "shared" }}")),
+            compressionService = ChatCompressionService(baseLlm),
+            recordingService = recordingService,
+            loopDetector = LoopDetectionService(baseLlm),
+            nextSpeakerChecker = NextSpeakerChecker(baseLlm),
+            injectionService = injectionService,
+            topicState = topicState,
+            agentRegistry = agentRegistry,
+            hookSystem = hookSystem,
+            maxSessionTurns = config.maxSteps.coerceAtLeast(8),
+            autoCompressThresholdRatio = config.autoCompressThresholdRatio,
+            enableNextSpeakerCheck = config.enableNextSpeakerCheck,
+            enableLoopDetection = config.enableLoopDetection,
+        )
+    }
+
+    private fun buildToolExecutionContext(missionId: String, runtime: MissionRuntime): ToolExecutionContext {
+        val subagentRunIds = ConcurrentHashMap<String, String>()
+        return ToolExecutionContext(
+            missionId = missionId,
+            workspaceRootProvider = workspaceRootProvider,
+            plansDir = File(stateRoot, "plans/$missionId"),
+            globalConfigDir = globalMemoryDir,
+            shellBridge = shellBridge,
+            browserBridge = browserBridge,
+            gitEngine = gitEngine,
+            mcpBridge = mcpBridge,
+            memoryManager = runtime.memoryManager,
+            contextArchive = runtime.contextArchive,
+            topicState = runtime.topicState,
+            trackerService = runtime.trackerService,
+            skillManager = runtime.skillManager,
+            policyEngine = runtime.policyEngine,
+            messageBus = runtime.messageBus,
+            injectionService = runtime.injectionService,
+            fileObservationTracker = runtime.fileObservationTracker,
+            spillService = runtime.spillService,
+            onTodosChanged = { todos ->
+                updateMission(missionId) { mission ->
+                    val boardEntry =
+                        TimelineEntry.TaskBoardEntry(
+                            id = UUID.randomUUID().toString(),
+                            title = "Execution Checklist",
+                            tasks = todos,
+                        )
+                    mission.copy(
+                        tasks = todos,
+                        timeline = mission.timeline + boardEntry,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            },
+            onTopicChanged = { transition ->
+                updateMission(missionId) { mission ->
+                    val topicEntry =
+                        TimelineEntry.TopicEntry(
+                            id = UUID.randomUUID().toString(),
+                            title = transition.title,
+                            strategicIntent = transition.strategicIntent,
+                            summary = transition.summary,
+                        )
+                    mission.copy(
+                        activeTopicTitle = transition.title,
+                        activeTopicIntent = transition.strategicIntent,
+                        timeline = mission.timeline + topicEntry,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            },
+            onArtifactPublished = { artifact ->
+                updateMission(missionId) { mission ->
+                    val entry =
+                        TimelineEntry.ArtifactEntry(
+                            id = UUID.randomUUID().toString(),
+                            artifactId = artifact.id,
+                            kind = artifact.kind,
+                            title = artifact.title,
+                            markdown = artifact.markdown,
+                        )
+                    val filteredArtifacts = mission.artifacts.filterNot { it.id == artifact.id } + artifact
+                    mission.copy(
+                        artifacts = filteredArtifacts,
+                        timeline = mission.timeline + entry,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            },
+            onPlanApproved = { planPath, nextMode ->
+                runtime.client.updateApprovedPlanPath(planPath)
+                updateMission(missionId) { mission ->
+                    mission.copy(
+                        approvalMode = nextMode,
+                        approvedPlanPath = planPath,
+                        statusLabel = "Executing plan (${nextMode.name})",
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            },
+            onSubagentEvent = { ev ->
+                val runId = subagentRunIds.getOrPut(ev.agentName) { UUID.randomUUID().toString() }
+                val subStatus = if (ev.isTerminal) ToolStepStatus.COMPLETED else ToolStepStatus.RUNNING
+                updateMission(missionId) { mission ->
+                    val existingIdx =
+                        mission.timeline.indexOfLast { it is TimelineEntry.SubagentEntry && it.runId == runId }
+                    val updatedTimeline =
+                        if (existingIdx >= 0) {
+                            mission.timeline.toMutableList().apply {
+                                val old = this[existingIdx] as TimelineEntry.SubagentEntry
+                                this[existingIdx] =
+                                    old.copy(
+                                        status = subStatus,
+                                        outputSummary = "${ev.statusText}: ${ev.detailText}".trim(':').trim(),
+                                    )
+                            }
+                        } else {
+                            mission.timeline +
+                                TimelineEntry.SubagentEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    runId = runId,
+                                    role = ev.agentName,
+                                    task = ev.detailText.ifBlank { ev.statusText },
+                                    status = subStatus,
+                                    outputSummary = ev.statusText,
+                                )
+                        }
+                    mission.copy(timeline = updatedTimeline, updatedAt = System.currentTimeMillis())
+                }
+                if (ev.isTerminal) subagentRunIds.remove(ev.agentName)
+            },
+        )
+    }
+
+    private fun handleSessionEvent(
+        missionId: String,
+        ev: AgentSessionEvent,
+        reasoningId: String,
+        narrativeId: String,
+        reasoningBuf: StringBuilder,
+        narrativeBuf: StringBuilder,
+        turnStartMs: Long,
+        markReasoningAdded: () -> Boolean,
+        markNarrativeAdded: () -> Boolean,
+    ) {
+        when (ev) {
+            is AgentSessionEvent.Thought -> {
+                reasoningBuf.append(ev.text)
+                val alreadyExists = markReasoningAdded()
+                updateMission(missionId) { mission ->
+                    val nextTimeline =
+                        if (!alreadyExists) {
+                            mission.timeline +
+                                TimelineEntry.ReasoningEntry(
+                                    id = reasoningId,
+                                    text = reasoningBuf.toString(),
+                                    isStreaming = true,
+                                    elapsedMs = System.currentTimeMillis() - turnStartMs,
+                                )
+                        } else {
+                            mission.timeline.map { entry ->
+                                if (entry is TimelineEntry.ReasoningEntry && entry.id == reasoningId) {
+                                    entry.copy(
+                                        text = reasoningBuf.toString(),
+                                        isStreaming = true,
+                                        elapsedMs = System.currentTimeMillis() - turnStartMs,
+                                    )
+                                } else {
+                                    entry
+                                }
+                            }
+                        }
+                    mission.copy(statusLabel = ev.subject.ifBlank { "Thinking..." }, timeline = nextTimeline)
+                }
+            }
+
+            is AgentSessionEvent.Content -> {
+                narrativeBuf.append(ev.text)
+                val alreadyExists = markNarrativeAdded()
+                updateMission(missionId) { mission ->
+                    val nextTimeline =
+                        if (!alreadyExists) {
+                            mission.timeline +
+                                TimelineEntry.NarrativeEntry(
+                                    id = narrativeId,
+                                    markdown = narrativeBuf.toString(),
+                                    isStreaming = true,
+                                )
+                        } else {
+                            mission.timeline.map { entry ->
+                                if (entry is TimelineEntry.NarrativeEntry && entry.id == narrativeId) {
+                                    entry.copy(markdown = narrativeBuf.toString(), isStreaming = true)
+                                } else {
+                                    entry
+                                }
+                            }
+                        }
+                    mission.copy(statusLabel = "Responding...", timeline = nextTimeline)
+                }
+            }
+
+            is AgentSessionEvent.ToolStatus -> {
+                val u = ev.update
+                if (u.status == ToolStepStatus.COMPLETED && u.diffPreview != null) {
+                    toolHub.onWorkspaceMutated()
+                }
+                val addedLines = u.diffPreview?.lines()?.count { it.startsWith("+") && !it.startsWith("+++") } ?: 0
+                val removedLines = u.diffPreview?.lines()?.count { it.startsWith("-") && !it.startsWith("---") } ?: 0
+                updateMission(missionId) { mission ->
+                    val idx =
+                        mission.timeline.indexOfLast { it is TimelineEntry.ToolStepEntry && it.toolCallId == u.callId }
+                    val timeline =
+                        if (idx >= 0) {
+                            mission.timeline.toMutableList().apply {
+                                val old = this[idx] as TimelineEntry.ToolStepEntry
+                                this[idx] =
+                                    old.copy(
+                                        status = u.status,
+                                        summary = u.summary.ifBlank { old.summary },
+                                        diffPreview = u.diffPreview ?: old.diffPreview,
+                                        addedLines = if (addedLines > 0) addedLines else old.addedLines,
+                                        removedLines = if (removedLines > 0) removedLines else old.removedLines,
+                                        durationMs = if (u.durationMs > 0L) u.durationMs else old.durationMs,
+                                        outputText = u.outputText.ifBlank { old.outputText },
+                                    )
+                            }
+                        } else {
+                            mission.timeline +
+                                TimelineEntry.ToolStepEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    toolCallId = u.callId,
+                                    toolName = u.toolName,
+                                    category = u.toolName.substringBefore("_"),
+                                    summary = u.summary.ifBlank { u.displayTitle },
+                                    inputJson = "",
+                                    status = u.status,
+                                    diffPreview = u.diffPreview,
+                                    addedLines = addedLines,
+                                    removedLines = removedLines,
+                                    durationMs = u.durationMs,
+                                    outputText = u.outputText,
+                                )
+                        }
+                    mission.copy(
+                        statusLabel =
+                            when (u.status) {
+                                ToolStepStatus.AWAITING_APPROVAL -> "Awaiting approval: ${u.toolName}"
+                                ToolStepStatus.RUNNING -> "Running ${u.displayTitle}"
+                                else -> mission.statusLabel
+                            },
+                        timeline = timeline,
+                    )
+                }
+            }
+
+            is AgentSessionEvent.ToolOutput -> {
+                val out = ev.output
+                if (out.chunk.isNotBlank()) {
+                    updateMission(missionId) { mission ->
+                        val idx =
+                            mission.timeline.indexOfLast {
+                                it is TimelineEntry.ToolStepEntry && it.toolCallId == out.callId
+                            }
+                        if (idx >= 0) {
+                            val timeline =
+                                mission.timeline.toMutableList().apply {
+                                    val old = this[idx] as TimelineEntry.ToolStepEntry
+                                    val combined =
+                                        if (old.outputText.isBlank()) out.chunk else "${old.outputText}\n${out.chunk}"
+                                    this[idx] = old.copy(outputText = combined.takeLast(12_000))
+                                }
+                            mission.copy(timeline = timeline)
+                        } else {
+                            mission
+                        }
+                    }
+                }
+            }
+
+            is AgentSessionEvent.ElicitationRequested -> {
+                val gate = mapDetailsToGate(missionId, ev.details, ev.subagentName)
+                gateToMission[gate.gateId] = missionId
+                _needsYouGates.update { it + gate }
+                if (gate is NeedsYouGate.UserQuestion) {
+                    appendTimeline(
+                        missionId,
+                        TimelineEntry.QuestionGateEntry(
+                            id = UUID.randomUUID().toString(),
+                            gateId = gate.gateId,
+                            question = gate.question,
+                            options = gate.options,
+                        ),
+                    )
+                }
+            }
+
+            is AgentSessionEvent.ContextCompressed -> {
+                appendTimeline(
+                    missionId,
+                    TimelineEntry.ContextCompressedEntry(
+                        id = UUID.randomUUID().toString(),
+                        beforeTokens = ev.beforeTokens,
+                        afterTokens = ev.afterTokens,
+                        archivedTurns = ev.archivedTurnsCount,
+                    ),
+                )
+            }
+
+            is AgentSessionEvent.UsageUpdated -> {
+                updateMission(missionId) {
+                    it.copy(
+                        totalTokens = ev.totalUsage.totalTokens,
+                        estimatedContextTokens = ev.estimatedContextTokens,
+                        contextWindowLimit = ev.contextLimit,
+                    )
+                }
+            }
+
+            is AgentSessionEvent.LoopNotice -> {
+                appendTimeline(
+                    missionId,
+                    TimelineEntry.ErrorEntry(
+                        id = UUID.randomUUID().toString(),
+                        message = if (ev.terminated) "Stopped (loop): ${ev.reason}" else "Loop recovery: ${ev.reason}",
+                    ),
+                )
+            }
+
+            is AgentSessionEvent.RetryNotice -> {
+                updateMission(missionId) { it.copy(statusLabel = "Retrying (${ev.attempt}/${ev.maxAttempts})...") }
+            }
+
+            is AgentSessionEvent.AgentEnd -> {
+                if (ev.verifiedFilesChanged.isNotEmpty()) {
+                    toolHub.onWorkspaceMutated()
+                }
+                val finalMode = runtimes[missionId]?.policyEngine?.approvalMode ?: ApprovalMode.DEFAULT
+                val needTerminalNarrative = narrativeBuf.isEmpty() && ev.finalText.isNotBlank() && !markNarrativeAdded()
+                updateMission(missionId) {
+                    val nextTimeline =
+                        if (needTerminalNarrative) {
+                            it.timeline +
+                                TimelineEntry.NarrativeEntry(
+                                    id = narrativeId,
+                                    markdown = ev.finalText,
+                                    isStreaming = false,
+                                )
+                        } else {
+                            it.timeline
+                        }
+                    it.copy(
+                        isRunning = false,
+                        approvalMode = finalMode,
+                        statusLabel = "Completed",
+                        modelDisplayName = ev.modelId.ifBlank { it.modelDisplayName },
+                        timeline = nextTimeline,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    private fun mapDetailsToGate(
+        missionId: String,
+        details: ConfirmationUiDetails,
+        subagentName: String?,
+    ): NeedsYouGate =
+        when (details) {
+            is ConfirmationUiDetails.Edit -> {
+                val added = details.diffPreview.lines().count { it.startsWith("+") && !it.startsWith("+++") }
+                val removed = details.diffPreview.lines().count { it.startsWith("-") && !it.startsWith("---") }
+                NeedsYouGate.ToolApproval(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    toolCallId = details.correlationId,
+                    toolName = details.toolName,
+                    summary = "${details.title}: ${details.subtitle}",
+                    inputJson = details.filePath,
+                    diffPreview = details.diffPreview,
+                    addedLines = added,
+                    removedLines = removed,
+                    subagentName = subagentName,
+                )
+            }
+            is ConfirmationUiDetails.Execute ->
+                NeedsYouGate.ToolApproval(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    toolCallId = details.correlationId,
+                    toolName = details.toolName,
+                    summary = "${details.title}: ${details.command}",
+                    inputJson = details.command,
+                    riskTierLabel = details.riskTier.name,
+                    subagentName = subagentName,
+                )
+            is ConfirmationUiDetails.Mcp ->
+                NeedsYouGate.ToolApproval(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    toolCallId = details.correlationId,
+                    toolName = details.toolName,
+                    summary = "${details.title} (${details.serverName})",
+                    inputJson = details.argsSummary,
+                    mcpServerName = details.serverName,
+                    subagentName = subagentName,
+                )
+            is ConfirmationUiDetails.Info ->
+                NeedsYouGate.ToolApproval(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    toolCallId = details.correlationId,
+                    toolName = details.toolName,
+                    summary = details.title,
+                    inputJson = details.promptMarkdown,
+                    canSaveAlwaysRule = false,
+                    subagentName = subagentName,
+                )
+            is ConfirmationUiDetails.PlanApproval ->
+                NeedsYouGate.PlanApproval(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    planFilePath = details.planFilePath,
+                    planMarkdown = details.planMarkdown,
+                )
+            is ConfirmationUiDetails.AskUser ->
+                NeedsYouGate.UserQuestion(
+                    gateId = details.correlationId,
+                    missionId = missionId,
+                    question = details.questions.firstOrNull()?.question ?: details.title,
+                    options = details.questions.firstOrNull()?.options?.map { it.label }.orEmpty(),
+                    questions = details.questions,
+                    subagentName = subagentName,
+                )
+        }
+
+    private fun computeExcludedTools(enabledGroups: Set<ToolCapabilityGroup>): Set<String> = buildSet {
+        if (ToolCapabilityGroup.FILES !in enabledGroups) {
+            addAll(
+                listOf(
+                    "read_file",
+                    "read_many_files",
+                    "write_file",
+                    "replace",
+                    "delete_file",
+                    "list_directory",
+                    "glob",
+                    "grep_search",
+                    "search_symbols",
+                )
+            )
+        }
+        if (ToolCapabilityGroup.SHELL !in enabledGroups) {
+            addAll(listOf("run_shell_command", "start_server", "stop_server", "read_terminal"))
+        }
+        if (ToolCapabilityGroup.BROWSER !in enabledGroups) {
+            addAll(listOf("browser_open", "browser_inspect", "browser_click", "browser_type", "browser_eval"))
+        }
+        if (ToolCapabilityGroup.GIT !in enabledGroups) {
+            addAll(listOf("git_status", "git_diff", "git_log", "git_commit"))
+        }
+        if (ToolCapabilityGroup.WEB !in enabledGroups) {
+            addAll(listOf("web_fetch", "google_web_search"))
+        }
+        if (ToolCapabilityGroup.SUBAGENTS !in enabledGroups) {
+            add("delegate_to_agent")
+        }
+    }
+
+    private fun appendTimeline(missionId: String, entry: TimelineEntry) {
+        updateMission(missionId) { mission ->
+            mission.copy(timeline = mission.timeline + entry, updatedAt = System.currentTimeMillis())
+        }
+    }
+
+    private fun finalizeStreamingEntries(
+        missionId: String,
+        reasoningId: String,
+        narrativeId: String,
+        turnStartMs: Long,
+    ) {
+        updateMission(missionId) { mission ->
+            mission.copy(
+                timeline =
+                    mission.timeline.map { entry ->
+                        when {
+                            entry is TimelineEntry.ReasoningEntry && entry.id == reasoningId ->
+                                entry.copy(isStreaming = false, elapsedMs = System.currentTimeMillis() - turnStartMs)
+                            entry is TimelineEntry.NarrativeEntry && entry.id == narrativeId ->
+                                entry.copy(isStreaming = false)
+                            else -> entry
+                        }
+                    }
+            )
+        }
+    }
+
+    private fun clearMissionGates(missionId: String) {
+        val gateIds = gateToMission.filterValues { it == missionId }.keys.toList()
+        gateIds.forEach { gateToMission.remove(it) }
+        _needsYouGates.update { list -> list.filterNot { it.missionId == missionId } }
+    }
+
+    private fun updateMission(missionId: String, transform: (MissionRecord) -> MissionRecord) {
+        missionRepo.update(missionId, transform = transform)
+    }
+}

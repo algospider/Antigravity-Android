@@ -1,0 +1,274 @@
+package dev.antigravity.mobile.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.ViewSidebar
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.antigravity.mobile.DockPanel
+import dev.antigravity.mobile.StudioDestination
+import dev.antigravity.mobile.ui.theme.LocalAntigravityColors
+
+@Composable
+fun StudioTopBar(
+    workspaceName: String,
+    missionTitle: String,
+    missionStatus: String,
+    isRunning: Boolean,
+    needsYouCount: Int,
+    terminalTabCount: Int,
+    artifactCount: Int,
+    changesCount: Int,
+    browserIsAgentActive: Boolean,
+    isDesktopLayout: Boolean,
+    activeDestination: StudioDestination,
+    desktopDockPanel: DockPanel,
+    showDesktopDock: Boolean,
+    onOpenMissionControl: () -> Unit,
+    onSelectDestination: (StudioDestination) -> Unit,
+    onSelectDesktopDock: (DockPanel) -> Unit,
+    onToggleDesktopDock: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalAntigravityColors.current
+
+    Column(modifier = modifier.fillMaxWidth().background(colors.sidebar)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!isDesktopLayout) {
+                Box {
+                    IconButton(onClick = onOpenMissionControl, modifier = Modifier.size(40.dp)) {
+                        Icon(
+                            imageVector = Icons.Outlined.Menu,
+                            contentDescription = "Mission Control",
+                            tint = colors.foreground,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    if (needsYouCount > 0) {
+                        Box(
+                            modifier =
+                                Modifier.align(Alignment.TopEnd)
+                                    .padding(top = 6.dp, end = 6.dp)
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.warning)
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f).clickable(enabled = !isDesktopLayout, onClick = onOpenMissionControl)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = workspaceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.foreground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (isRunning) {
+                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(colors.success))
+                    }
+                }
+                Text(
+                    text = "$missionTitle · $missionStatus",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedForeground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (needsYouCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.warning.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.45f)),
+                    onClick = onOpenMissionControl,
+                ) {
+                    Text(
+                        text = "$needsYouCount Needs you",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.warning,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (isDesktopLayout) {
+                IconButton(onClick = onToggleDesktopDock, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.ViewSidebar,
+                        contentDescription = "Toggle Inspector Dock",
+                        tint = if (showDesktopDock) colors.accent else colors.secondaryForeground,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+            }
+
+            IconButton(onClick = onOpenSettings, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = "Studio Configuration",
+                    tint = colors.secondaryForeground,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+        }
+
+        if (!isDesktopLayout) {
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StudioDestination.entries.forEach { dest ->
+                    val badge: String? =
+                        when (dest) {
+                            StudioDestination.MISSION -> if (isRunning) "LIVE" else null
+                            StudioDestination.WORKBENCH -> if (changesCount > 0) changesCount.toString() else null
+                            StudioDestination.TERMINAL ->
+                                if (terminalTabCount > 0) terminalTabCount.toString() else null
+                            StudioDestination.BROWSER -> if (browserIsAgentActive) "AUTO" else null
+                            StudioDestination.ARTIFACTS -> if (artifactCount > 0) artifactCount.toString() else null
+                        }
+                    SwitcherChip(
+                        label = dest.label,
+                        badge = badge,
+                        selected = activeDestination == dest,
+                        accentBadge =
+                            (dest == StudioDestination.MISSION && isRunning) ||
+                                (dest == StudioDestination.BROWSER && browserIsAgentActive),
+                        onClick = { onSelectDestination(dest) },
+                    )
+                }
+            }
+        } else {
+            // Desktop: center shows Mission vs Artifacts, dock tabs control the right workbench
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SwitcherChip(
+                        label = "Mission",
+                        badge = if (isRunning) "LIVE" else null,
+                        selected = activeDestination == StudioDestination.MISSION,
+                        accentBadge = isRunning,
+                        onClick = { onSelectDestination(StudioDestination.MISSION) },
+                    )
+                    SwitcherChip(
+                        label = "Artifacts",
+                        badge = if (artifactCount > 0) artifactCount.toString() else null,
+                        selected = activeDestination == StudioDestination.ARTIFACTS,
+                        accentBadge = false,
+                        onClick = { onSelectDestination(StudioDestination.ARTIFACTS) },
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DockPanel.entries.forEach { panel ->
+                        val badge =
+                            when (panel) {
+                                DockPanel.CODE_AND_GIT -> if (changesCount > 0) changesCount.toString() else null
+                                DockPanel.TERMINAL -> if (terminalTabCount > 0) terminalTabCount.toString() else null
+                                DockPanel.BROWSER -> if (browserIsAgentActive) "AUTO" else null
+                                DockPanel.ARTIFACTS -> if (artifactCount > 0) artifactCount.toString() else null
+                            }
+                        SwitcherChip(
+                            label = panel.label,
+                            badge = badge,
+                            selected = showDesktopDock && desktopDockPanel == panel,
+                            accentBadge = panel == DockPanel.BROWSER && browserIsAgentActive,
+                            onClick = { onSelectDesktopDock(panel) },
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = colors.border)
+    }
+}
+
+@Composable
+private fun SwitcherChip(label: String, badge: String?, selected: Boolean, accentBadge: Boolean, onClick: () -> Unit) {
+    val colors = LocalAntigravityColors.current
+    val bg by animateColorAsState(if (selected) colors.card else colors.sidebarElevated, label = "chipBg")
+    val borderColor by
+        animateColorAsState(if (selected) colors.accent.copy(alpha = 0.8f) else colors.border, label = "chipBorder")
+    val textColor by
+        animateColorAsState(if (selected) colors.foreground else colors.secondaryForeground, label = "chipText")
+
+    Box(
+        modifier =
+            Modifier.clip(RoundedCornerShape(8.dp))
+                .background(bg)
+                .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+                .clickable(onClick = onClick)
+                .padding(horizontal = 11.dp, vertical = 6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor,
+                fontSize = 12.sp,
+            )
+            if (badge != null) {
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    fontSize = 10.sp,
+                    color = if (accentBadge) colors.success else colors.mutedForeground,
+                )
+            }
+        }
+    }
+}
