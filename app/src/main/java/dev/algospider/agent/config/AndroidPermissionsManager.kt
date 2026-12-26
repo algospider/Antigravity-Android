@@ -1,12 +1,14 @@
 package dev.algospider.agent.config
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import dev.algospider.agent.workspace.LocalStoragePaths
@@ -84,6 +86,53 @@ object AndroidPermissionsManager {
         )
     }
 
+    fun inspectDeviceReadiness(
+        context: Context,
+        adrenoChipHex: String? = null,
+        isLargeScreen: Boolean = false,
+    ): DeviceReadinessProfile {
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty().ifEmpty { listOf("unknown") }
+        val primaryAbi = supportedAbis.firstOrNull() ?: "unknown"
+        val manufacturer =
+            Build.MANUFACTURER.orEmpty()
+                .ifBlank { "Android" }
+                .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        val brand = Build.BRAND.orEmpty()
+        val model = Build.MODEL.orEmpty().ifBlank { "Device" }
+
+        val totalRamMb =
+            runCatching {
+                    val am = context.getSystemService(ActivityManager::class.java)
+                    val mem = ActivityManager.MemoryInfo()
+                    am?.getMemoryInfo(mem)
+                    mem.totalMem / (1024L * 1024L)
+                }
+                .getOrDefault(0L)
+
+        val freeStorageMb =
+            runCatching {
+                    val stat = StatFs(context.filesDir.absolutePath)
+                    (stat.availableBlocksLong * stat.blockSizeLong) / (1024L * 1024L)
+                }
+                .getOrDefault(0L)
+
+        return DeviceReadinessProfile(
+            manufacturer = manufacturer,
+            model = model,
+            androidVersionName = Build.VERSION.RELEASE.orEmpty().ifBlank { "API ${Build.VERSION.SDK_INT}" },
+            sdkInt = Build.VERSION.SDK_INT,
+            primaryAbi = primaryAbi,
+            supportedAbis = supportedAbis,
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            ramTotalMb = totalRamMb,
+            freeStorageMb = freeStorageMb,
+            oemFamily = DeviceSetupCatalog.classifyOem(manufacturer, brand),
+            supportsNativeProotRs = supportedAbis.any { it.equals("arm64-v8a", ignoreCase = true) },
+            adrenoChipHex = adrenoChipHex,
+            isLargeScreen = isLargeScreen,
+        )
+    }
+
     fun missingRuntimePermissionsForPrompt(context: Context): Array<String> {
         val snap = inspect(context)
         val needed = mutableListOf<String>()
@@ -99,6 +148,41 @@ object AndroidPermissionsManager {
         }
         return needed.toTypedArray()
     }
+
+    /** Full set of runtime permissions offered during the guided onboarding step. */
+    fun missingAllRuntimePermissionsForGuide(context: Context): Array<String> {
+        val snap = inspect(context)
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !snap.notificationsGranted) {
+            needed += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !snap.mediaGranted && !snap.storageGranted) {
+            needed += Manifest.permission.READ_MEDIA_IMAGES
+            needed += Manifest.permission.READ_MEDIA_VIDEO
+            needed += Manifest.permission.READ_MEDIA_AUDIO
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                needed += Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            }
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q && !snap.storageGranted) {
+            needed += Manifest.permission.READ_EXTERNAL_STORAGE
+            needed += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        }
+        if (Build.VERSION.SDK_INT >= 36 && !snap.localNetworkGranted) {
+            needed += PERM_ACCESS_LOCAL_NETWORK
+        }
+        return needed.distinct().toTypedArray()
+    }
+
+    fun createAppDetailsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+
+    fun createDeveloperOptionsIntent(context: Context): Intent {
+        val dev = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        return if (dev.resolveActivity(context.packageManager) != null) dev else createAppDetailsIntent(context)
+    }
+
+    fun createMediaPermissionsSettingsIntent(context: Context): Intent = createAppDetailsIntent(context)
 
     fun createAllFilesAccessIntent(context: Context): Intent =
         LocalStoragePaths.createManageStorageIntent(context)

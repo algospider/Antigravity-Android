@@ -72,6 +72,8 @@ import dev.algospider.agent.ui.components.StudioTopBar
 import dev.algospider.agent.ui.mission.MissionWorkspacePane
 import dev.algospider.agent.ui.missioncontrol.MissionControlPane
 import dev.algospider.agent.ui.settings.StudioSettingsSheet
+import dev.algospider.agent.ui.setup.SetupGuideSheet
+import dev.algospider.agent.ui.setup.SetupGuideStep
 import dev.algospider.agent.ui.theme.AntigravityTheme
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
 import dev.algospider.agent.ui.workbench.BrowserWorkbench
@@ -154,17 +156,32 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     var showSettings by remember { mutableStateOf(false) }
+    var showSetupGuide by remember { mutableStateOf(false) }
+    var setupGuideStartStep by remember { mutableStateOf(SetupGuideStep.WELCOME) }
+    var initialGuideChecked by remember { mutableStateOf(false) }
+
+    val config by coordinator.config.collectAsState()
+    val isConfigLoaded by coordinator.isConfigLoaded.collectAsState()
 
     val runtimePermLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             coordinator.refreshPermissions(context)
         }
 
-    LaunchedEffect(Unit) {
-        coordinator.refreshPermissions(context)
-        val missing = AndroidPermissionsManager.missingRuntimePermissionsForPrompt(context)
-        if (missing.isNotEmpty()) {
-            runtimePermLauncher.launch(missing)
+    LaunchedEffect(Unit) { coordinator.refreshPermissions(context) }
+
+    LaunchedEffect(isConfigLoaded, config.hasCompletedSetupGuide) {
+        if (isConfigLoaded && !initialGuideChecked) {
+            initialGuideChecked = true
+            if (!config.hasCompletedSetupGuide) {
+                setupGuideStartStep = SetupGuideStep.WELCOME
+                showSetupGuide = true
+            } else {
+                val missing = AndroidPermissionsManager.missingRuntimePermissionsForPrompt(context)
+                if (missing.isNotEmpty()) {
+                    runtimePermLauncher.launch(missing)
+                }
+            }
         }
     }
 
@@ -205,9 +222,16 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
 
     BackHandler(
         enabled =
-            drawerState.isOpen || showSettings || (!isDesktopLayout && activeDestination != StudioDestination.MISSION)
+            drawerState.isOpen ||
+                showSetupGuide ||
+                showSettings ||
+                (!isDesktopLayout && activeDestination != StudioDestination.MISSION)
     ) {
         when {
+            showSetupGuide -> {
+                coordinator.completeSetupGuide()
+                showSetupGuide = false
+            }
             showSettings -> showSettings = false
             drawerState.isOpen -> scope.launch { drawerState.close() }
             !isDesktopLayout && activeDestination != StudioDestination.MISSION ->
@@ -278,6 +302,10 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                     onSelectDestination = coordinator::selectDestination,
                     onSelectDesktopDock = coordinator::selectDesktopDock,
                     onToggleDesktopDock = coordinator::toggleDesktopDock,
+                    onOpenSetupGuide = {
+                        setupGuideStartStep = SetupGuideStep.WELCOME
+                        showSetupGuide = true
+                    },
                     onOpenSettings = { showSettings = true },
                 )
 
@@ -290,6 +318,10 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                                 coordinator = coordinator,
                                 isDesktopLayout = true,
                                 onOpenSettings = { showSettings = true },
+                                onOpenSetupGuide = { step ->
+                                    setupGuideStartStep = step
+                                    showSetupGuide = true
+                                },
                             )
                         }
                         if (showDesktopDock) {
@@ -321,6 +353,10 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                                     coordinator = coordinator,
                                     isDesktopLayout = false,
                                     onOpenSettings = { showSettings = true },
+                                    onOpenSetupGuide = { step ->
+                                        setupGuideStartStep = step
+                                        showSetupGuide = true
+                                    },
                                 )
                             StudioDestination.WORKBENCH ->
                                 CodeAndGitWorkbench(coordinator = coordinator, isDesktopLayout = false)
@@ -394,6 +430,22 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
     }
 
     if (showSettings) {
-        StudioSettingsSheet(coordinator = coordinator, onDismiss = { showSettings = false })
+        StudioSettingsSheet(
+            coordinator = coordinator,
+            onOpenSetupGuide = {
+                setupGuideStartStep = SetupGuideStep.WELCOME
+                showSetupGuide = true
+            },
+            onDismiss = { showSettings = false },
+        )
+    }
+
+    if (showSetupGuide) {
+        SetupGuideSheet(
+            coordinator = coordinator,
+            initialStep = setupGuideStartStep,
+            onOpenSettings = { showSettings = true },
+            onDismiss = { showSetupGuide = false },
+        )
     }
 }

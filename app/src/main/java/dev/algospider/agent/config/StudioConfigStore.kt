@@ -20,8 +20,10 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.serialization.Serializable
@@ -192,6 +194,7 @@ data class StudioConfigState(
     val activeProviderId: String = DEFAULT_GEMINI_ID,
     val activeModelId: String = "gemini-2.5-flash",
     val mcpServers: List<McpServerProfile> = emptyList(),
+    val hasCompletedSetupGuide: Boolean = false,
 ) {
     fun resolveActiveProviderAndModel(): Pair<ProviderSetting, Model>? {
         val prov =
@@ -294,11 +297,21 @@ class StudioConfigStore(context: Context) {
         isLenient = true
     }
 
+    private val _isLoaded = MutableStateFlow(false)
+    val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
     val state: StateFlow<StudioConfigState> =
         dataStore.data
             .map { prefs ->
-                val raw = prefs[KEY_CONFIG_JSON] ?: return@map StudioConfigState()
-                runCatching { json.decodeFromString<StudioConfigState>(raw) }.getOrElse { StudioConfigState() }
+                val raw = prefs[KEY_CONFIG_JSON]
+                val decoded =
+                    if (raw == null) {
+                        StudioConfigState()
+                    } else {
+                        runCatching { json.decodeFromString<StudioConfigState>(raw) }.getOrElse { StudioConfigState() }
+                    }
+                _isLoaded.value = true
+                decoded
             }
             .stateIn(scope, SharingStarted.Eagerly, StudioConfigState())
 

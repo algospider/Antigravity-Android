@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ViewSidebar
@@ -58,6 +59,7 @@ fun StudioTopBar(
     onSelectDestination: (StudioDestination) -> Unit,
     onSelectDesktopDock: (DockPanel) -> Unit,
     onToggleDesktopDock: () -> Unit,
+    onOpenSetupGuide: () -> Unit = {},
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -144,6 +146,15 @@ fun StudioTopBar(
                         modifier = Modifier.size(19.dp),
                     )
                 }
+            }
+
+            IconButton(onClick = onOpenSetupGuide, modifier = Modifier.size(38.dp)) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+                    contentDescription = "Setup & Beginner Guide",
+                    tint = colors.secondaryForeground,
+                    modifier = Modifier.size(19.dp),
+                )
             }
 
             IconButton(onClick = onOpenSettings, modifier = Modifier.size(40.dp)) {

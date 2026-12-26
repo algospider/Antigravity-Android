@@ -82,7 +82,7 @@ private enum class SettingsTab(val label: String) {
 }
 
 @Composable
-fun StudioSettingsSheet(coordinator: StudioCoordinator, onDismiss: () -> Unit) {
+fun StudioSettingsSheet(coordinator: StudioCoordinator, onOpenSetupGuide: () -> Unit = {}, onDismiss: () -> Unit) {
     val colors = LocalAntigravityColors.current
     val config by coordinator.config.collectAsState()
     val activeWorkspace by coordinator.workspaceStore.activeWorkspace.collectAsState()
@@ -247,6 +247,10 @@ fun StudioSettingsSheet(coordinator: StudioCoordinator, onDismiss: () -> Unit) {
                                     }
                                 },
                                 onRepairSandbox = { coordinator.terminalRuntime.resetAndReinstallSandbox() },
+                                onOpenSetupGuide = {
+                                    onDismiss()
+                                    onOpenSetupGuide()
+                                },
                                 mcpServers = config.mcpServers,
                                 statuses = mcpStatuses,
                                 onAddMcp = coordinator::addMcpServer,
@@ -1067,6 +1071,7 @@ private fun McpAndAppearanceTab(
     onGrantNotifications: () -> Unit,
     onGrantBattery: () -> Unit,
     onRepairSandbox: () -> Unit,
+    onOpenSetupGuide: () -> Unit,
     mcpServers: List<dev.algospider.agent.mcp.McpServerProfile>,
     statuses: Map<String, dev.algospider.agent.mcp.McpServerStatus>,
     onAddMcp: (String, String, McpTransportKind) -> Unit,
@@ -1109,6 +1114,9 @@ private fun McpAndAppearanceTab(
             )
             OutlinedButton(onClick = onRepairSandbox, shape = RoundedCornerShape(8.dp)) {
                 Text("Reset / Reinstall Ubuntu PRoot Sandbox")
+            }
+            OutlinedButton(onClick = onOpenSetupGuide, shape = RoundedCornerShape(8.dp)) {
+                Text("Open Setup & Beginner Guide")
             }
         }
     }

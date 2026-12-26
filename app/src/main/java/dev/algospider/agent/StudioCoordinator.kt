@@ -159,6 +159,7 @@ class StudioCoordinator(
     }
 
     val config: StateFlow<StudioConfigState> = configStore.state
+    val isConfigLoaded: StateFlow<Boolean> = configStore.isLoaded
     val missions: StateFlow<List<MissionRecord>> = kernel.missions
     val needsYouGates: StateFlow<List<NeedsYouGate>> = kernel.needsYouGates
 
@@ -498,6 +499,8 @@ class StudioCoordinator(
     // ── Config, Live Models & MCP Management ────────────────────────────
 
     fun setThemeMode(mode: StudioThemeMode) = scope.launch { configStore.update { it.copy(themeMode = mode) } }
+
+    fun completeSetupGuide() = scope.launch { configStore.update { it.copy(hasCompletedSetupGuide = true) } }
 
     fun setMode(mode: AgentMode) = scope.launch { configStore.update { it.copy(defaultMode = mode) } }
 

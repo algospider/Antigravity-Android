@@ -80,5 +80,82 @@ class StudioConfigAndPermissionsTest {
             assertThat(preset.sampleModels).isNotEmpty()
             assertThat(preset.defaultBaseUrl).startsWith("http")
         }
+        assertThat(defaults.hasCompletedSetupGuide).isFalse()
+    }
+
+    @Test
+    fun `device setup catalog classifies all major OEMs and adapts permissions per Android API level`() {
+        assertThat(DeviceSetupCatalog.classifyOem("Samsung", "samsung")).isEqualTo(AndroidOemFamily.SAMSUNG)
+        assertThat(DeviceSetupCatalog.classifyOem("Xiaomi", "POCO")).isEqualTo(AndroidOemFamily.XIAOMI)
+        assertThat(DeviceSetupCatalog.classifyOem("OnePlus")).isEqualTo(AndroidOemFamily.OPPO_ONEPLUS_REALME)
+        assertThat(DeviceSetupCatalog.classifyOem("vivo", "iQOO")).isEqualTo(AndroidOemFamily.VIVO_IQOO)
+        assertThat(DeviceSetupCatalog.classifyOem("Google", "google")).isEqualTo(AndroidOemFamily.GOOGLE_PIXEL)
+        assertThat(DeviceSetupCatalog.classifyOem("HONOR")).isEqualTo(AndroidOemFamily.HUAWEI_HONOR)
+        assertThat(DeviceSetupCatalog.classifyOem("Fairphone")).isEqualTo(AndroidOemFamily.GENERIC_AOSP)
+
+        val api28Profile =
+            DeviceReadinessProfile(
+                manufacturer = "Xiaomi",
+                model = "Redmi Note",
+                androidVersionName = "9",
+                sdkInt = 28,
+                primaryAbi = "armeabi-v7a",
+                supportedAbis = listOf("armeabi-v7a"),
+                cpuCores = 4,
+                ramTotalMb = 4096,
+                freeStorageMb = 12000,
+                oemFamily = AndroidOemFamily.XIAOMI,
+                supportsNativeProotRs = false,
+                adrenoChipHex = null,
+                isLargeScreen = false,
+            )
+        val api28Items = DeviceSetupCatalog.buildPermissionItems(api28Profile, null)
+        assertThat(api28Items.map { it.id })
+            .containsExactly(GuidePermissionId.STORAGE, GuidePermissionId.NOTIFICATIONS, GuidePermissionId.BATTERY)
+        assertThat(api28Items.first().actionLabel).isEqualTo("Grant Now")
+
+        val api36Profile =
+            api28Profile.copy(
+                manufacturer = "samsung",
+                model = "SM-S931W",
+                androidVersionName = "16",
+                sdkInt = 36,
+                primaryAbi = "arm64-v8a",
+                supportedAbis = listOf("arm64-v8a"),
+                cpuCores = 8,
+                oemFamily = AndroidOemFamily.SAMSUNG,
+                supportsNativeProotRs = true,
+                adrenoChipHex = "0x44050001",
+            )
+        val api36Items =
+            DeviceSetupCatalog.buildPermissionItems(
+                api36Profile,
+                PermissionStatusSnapshot(
+                    storageGranted = true,
+                    notificationsGranted = true,
+                    mediaGranted = false,
+                    localNetworkGranted = true,
+                    batteryUnrestricted = true,
+                ),
+            )
+        assertThat(api36Items.map { it.id })
+            .containsExactly(
+                GuidePermissionId.STORAGE,
+                GuidePermissionId.NOTIFICATIONS,
+                GuidePermissionId.BATTERY,
+                GuidePermissionId.MEDIA,
+                GuidePermissionId.LOCAL_NETWORK,
+            )
+        assertThat(api36Items.all { it.granted }).isTrue()
+
+        AndroidOemFamily.entries.forEach { oem ->
+            val guide = DeviceSetupCatalog.getOemBackgroundGuide(oem)
+            assertThat(guide.exactSteps).isNotEmpty()
+            assertThat(guide.badge).isNotEmpty()
+        }
+        assertThat(DeviceSetupCatalog.providerGuides().size).isAtLeast(6)
+        assertThat(DeviceSetupCatalog.workspaceGuides()).hasSize(4)
+        assertThat(DeviceSetupCatalog.starterPrompts()).hasSize(3)
+        assertThat(DeviceSetupCatalog.quickTroubleshootingTips()).hasSize(4)
     }
 }

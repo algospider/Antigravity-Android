@@ -100,6 +100,7 @@ import dev.algospider.agent.kernel.ToolStepStatus
 import dev.algospider.agent.kernel.confirmation.QuestionSpec
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.llm.models.UIMessagePart
+import dev.algospider.agent.ui.setup.SetupGuideStep
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
 import dev.algospider.agent.workspace.PathSafety
 import java.io.File
@@ -109,6 +110,7 @@ fun MissionWorkspacePane(
     coordinator: StudioCoordinator,
     isDesktopLayout: Boolean,
     onOpenSettings: () -> Unit,
+    onOpenSetupGuide: (SetupGuideStep) -> Unit = { _ -> onOpenSettings() },
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAntigravityColors.current
@@ -239,7 +241,7 @@ fun MissionWorkspacePane(
                         shape = RoundedCornerShape(8.dp),
                         color = colors.card,
                         border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.45f)),
-                        onClick = onOpenSettings,
+                        onClick = { onOpenSetupGuide(SetupGuideStep.AI_MODEL) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -271,6 +273,7 @@ fun MissionWorkspacePane(
                 EmptyMissionCanvas(
                     workspaceName = activeWorkspace.name,
                     fileCount = workspaceFiles.size,
+                    onOpenSetupGuide = { onOpenSetupGuide(SetupGuideStep.WELCOME) },
                     onLaunchPrompt = { coordinator.submitPrompt(it) },
                 )
             } else {
@@ -1882,7 +1885,12 @@ private fun DynamicComposerBar(
 }
 
 @Composable
-private fun EmptyMissionCanvas(workspaceName: String, fileCount: Int, onLaunchPrompt: (String) -> Unit) {
+private fun EmptyMissionCanvas(
+    workspaceName: String,
+    fileCount: Int,
+    onOpenSetupGuide: () -> Unit,
+    onLaunchPrompt: (String) -> Unit,
+) {
     val colors = LocalAntigravityColors.current
     val starters =
         listOf(
@@ -1895,17 +1903,36 @@ private fun EmptyMissionCanvas(workspaceName: String, fileCount: Int, onLaunchPr
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = "Ready in $workspaceName",
-                style = MaterialTheme.typography.headlineSmall,
-                color = colors.foreground,
-            )
-            Text(
-                text = "$fileCount workspace files ready",
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = colors.mutedForeground,
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Ready in $workspaceName",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = colors.foreground,
+                )
+                Text(
+                    text = "$fileCount workspace files ready",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.mutedForeground,
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.card,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
+                onClick = onOpenSetupGuide,
+            ) {
+                Text(
+                    text = "Setup & Guide",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accent,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
         }
 
         Spacer(Modifier.height(4.dp))
