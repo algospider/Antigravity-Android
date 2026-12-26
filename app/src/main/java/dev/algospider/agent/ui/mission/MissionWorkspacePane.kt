@@ -13,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -131,6 +133,8 @@ fun MissionWorkspacePane(
         }
 
     val listState = rememberLazyListState()
+    var showModelSwitcher by remember { mutableStateOf(false) }
+
     LaunchedEffect(currentMission?.timeline?.size) {
         val count = currentMission?.timeline?.size ?: 0
         if (count > 0) {
@@ -323,7 +327,7 @@ fun MissionWorkspacePane(
                 val next = modes[(modes.indexOf(config.thinkingMode) + 1) % modes.size]
                 coordinator.setThinkingMode(next)
             },
-            onOpenModelSelector = onOpenSettings,
+            onOpenModelSelector = { showModelSwitcher = true },
             onAttachFile = { coordinator.attachFile(it) },
             onAttachSpecial = { kind ->
                 when (kind) {
@@ -340,6 +344,288 @@ fun MissionWorkspacePane(
             onSend = { text, parts -> coordinator.submitPrompt(text, parts) },
             onStop = { coordinator.stopActiveMission() },
         )
+    }
+
+    if (showModelSwitcher) {
+        QuickModelSwitcherDialog(
+            coordinator = coordinator,
+            onDismiss = { showModelSwitcher = false },
+            onOpenProviderSettings = {
+                showModelSwitcher = false
+                onOpenSettings()
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickModelSwitcherDialog(
+    coordinator: StudioCoordinator,
+    onDismiss: () -> Unit,
+    onOpenProviderSettings: () -> Unit,
+) {
+    val colors = LocalAntigravityColors.current
+    val config by coordinator.config.collectAsState()
+    val resolved = remember(config) { config.resolveActiveProviderAndModel() }
+    val activeProvId = resolved?.first?.id?.toString() ?: config.activeProviderId
+    val activeModelId = resolved?.second?.modelId ?: config.activeModelId
+
+    var filterText by remember { mutableStateOf("") }
+    var customModelDraft by remember(activeModelId) { mutableStateOf(activeModelId) }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier =
+                Modifier.fillMaxWidth(0.94f)
+                    .widthIn(max = 640.dp)
+                    .heightIn(max = 680.dp)
+                    .navigationBarsPadding()
+                    .imePadding(),
+            shape = RoundedCornerShape(14.dp),
+            color = colors.canvas,
+            border = BorderStroke(1.dp, colors.border),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(colors.sidebar)
+                            .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Switch Model & Agent Mode",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.foreground,
+                        )
+                        Text(
+                            text = "Active: ${resolved?.first?.name ?: "None"} · $activeModelId",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Close", tint = colors.foreground)
+                    }
+                }
+
+                HorizontalDivider(color = colors.border)
+
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AgentMode.entries.forEach { modeItem ->
+                            val selected = config.defaultMode == modeItem
+                            Surface(
+                                shape = RoundedCornerShape(7.dp),
+                                color = if (selected) colors.accentMuted else colors.card,
+                                border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+                                onClick = { coordinator.setMode(modeItem) },
+                            ) {
+                                Text(
+                                    text = modeItem.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) colors.accent else colors.secondaryForeground,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                        AgentThinkingMode.entries.forEach { tMode ->
+                            val selected = config.thinkingMode == tMode
+                            Surface(
+                                shape = RoundedCornerShape(7.dp),
+                                color = if (selected) colors.accentMuted else colors.card,
+                                border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+                                onClick = { coordinator.setThinkingMode(tMode) },
+                            ) {
+                                Text(
+                                    text = "Think: ${tMode.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) colors.accent else colors.secondaryForeground,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = filterText,
+                        onValueChange = { filterText = it },
+                        placeholder = { Text("Search models across configured providers…", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    val sortedProviders =
+                        remember(config.providers, activeProvId) {
+                            config.providers.sortedByDescending { it.id.toString() == activeProvId }
+                        }
+
+                    sortedProviders.forEach { provider ->
+                        val isProvActive = provider.id.toString() == activeProvId
+                        val matchingModels =
+                            remember(provider.models, filterText) {
+                                val list =
+                                    if (filterText.isBlank()) provider.models
+                                    else
+                                        provider.models.filter {
+                                            it.modelId.contains(filterText, ignoreCase = true) ||
+                                                it.displayName.contains(filterText, ignoreCase = true)
+                                        }
+                                list.take(if (filterText.isBlank()) 24 else 48)
+                            }
+                        if (matchingModels.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.card,
+                                border =
+                                    BorderStroke(
+                                        1.dp,
+                                        if (isProvActive) colors.accent.copy(alpha = 0.7f) else colors.border,
+                                    ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(11.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = provider.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.foreground,
+                                        )
+                                        Text(
+                                            text = "${provider.models.size} models",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.mutedForeground,
+                                        )
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        matchingModels.forEach { model ->
+                                            val selected =
+                                                isProvActive && model.modelId.equals(activeModelId, ignoreCase = true)
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (selected) colors.accent else colors.secondary,
+                                                onClick = {
+                                                    coordinator.selectModel(provider.id.toString(), model.modelId)
+                                                    onDismiss()
+                                                },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    if (selected) {
+                                                        Icon(
+                                                            Icons.Outlined.Check,
+                                                            null,
+                                                            tint = colors.onAccent,
+                                                            modifier = Modifier.size(12.dp),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = model.displayName.ifEmpty { model.modelId },
+                                                        fontSize = 11.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = if (selected) colors.onAccent else colors.foreground,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (resolved != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = customModelDraft,
+                                onValueChange = { customModelDraft = it },
+                                label = { Text("Custom model for ${resolved.first.name}", fontSize = 12.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = colors.accent,
+                                onClick = {
+                                    if (customModelDraft.isNotBlank()) {
+                                        coordinator.selectModel(resolved.first.id.toString(), customModelDraft.trim())
+                                        onDismiss()
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    text = "Use",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.onAccent,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = colors.border)
+                Row(
+                    modifier = Modifier.fillMaxWidth().background(colors.sidebar).padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.card,
+                        border = BorderStroke(1.dp, colors.border),
+                        onClick = onOpenProviderSettings,
+                    ) {
+                        Text(
+                            text = "Add Keys / Fetch Live Models",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = colors.secondary, onClick = onDismiss) {
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.foreground,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

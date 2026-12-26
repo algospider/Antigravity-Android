@@ -212,6 +212,16 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
     val browserState by coordinator.browserController.state.collectAsState()
     val selectedArtifact by coordinator.selectedArtifact.collectAsState()
     val toastBanner by coordinator.toastBanner.collectAsState()
+    val returnToSetupStep by coordinator.returnToSetupGuideStep.collectAsState()
+
+    LaunchedEffect(returnToSetupStep) {
+        val stepIdx = returnToSetupStep
+        if (stepIdx != null) {
+            setupGuideStartStep = SetupGuideStep.entries[stepIdx.coerceIn(0, SetupGuideStep.entries.lastIndex)]
+            showSetupGuide = true
+            coordinator.consumeReturnToSetupGuide()
+        }
+    }
 
     LaunchedEffect(toastBanner) {
         if (toastBanner != null) {
@@ -445,6 +455,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
             coordinator = coordinator,
             initialStep = setupGuideStartStep,
             onOpenSettings = { showSettings = true },
+            onHideTemporarily = { showSetupGuide = false },
             onDismiss = { showSetupGuide = false },
         )
     }

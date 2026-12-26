@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -176,6 +178,7 @@ fun StudioSettingsSheet(coordinator: StudioCoordinator, onOpenSetupGuide: () -> 
                         SettingsTab.PROVIDERS ->
                             ProvidersAndModelsTab(
                                 coordinator = coordinator,
+                                configState = config,
                                 providers = config.providers,
                                 activeProviderId = config.activeProviderId,
                                 activeModelId = config.activeModelId,
@@ -264,9 +267,11 @@ fun StudioSettingsSheet(coordinator: StudioCoordinator, onOpenSetupGuide: () -> 
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProvidersAndModelsTab(
     coordinator: StudioCoordinator,
+    configState: dev.algospider.agent.config.StudioConfigState,
     providers: List<ProviderSetting>,
     activeProviderId: String,
     activeModelId: String,
@@ -275,7 +280,10 @@ private fun ProvidersAndModelsTab(
     val colors = LocalAntigravityColors.current
     val catalogProviders by coordinator.catalogProviders.collectAsState()
     var catalogFilter by remember { mutableStateOf("") }
-    var selectedPreset by remember { mutableStateOf(ProviderPreset.GEMINI) }
+    val resolvedActive = remember(configState) { configState.resolveActiveProviderAndModel() }
+    var selectedPreset by remember {
+        mutableStateOf(resolvedActive?.first?.let { configState.presetForProvider(it) } ?: ProviderPreset.GEMINI)
+    }
     var apiKey by
         remember(selectedPreset) {
             val existing = providers.firstOrNull { it.name.equals(selectedPreset.displayName, ignoreCase = true) }
@@ -301,7 +309,7 @@ private fun ProvidersAndModelsTab(
             mutableStateOf(url)
         }
     var customModel by
-        remember(selectedPreset) {
+        remember(selectedPreset, activeProviderId, activeModelId) {
             val existing = providers.firstOrNull { it.name.equals(selectedPreset.displayName, ignoreCase = true) }
             val currentModel =
                 if (existing != null && existing.id.toString() == activeProviderId && activeModelId.isNotBlank()) {
@@ -311,6 +319,24 @@ private fun ProvidersAndModelsTab(
                 }
             mutableStateOf(currentModel)
         }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = colors.accentMuted,
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(11.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = "Current Active Model", style = MaterialTheme.typography.labelSmall, color = colors.accent)
+            Text(
+                text = "${resolvedActive?.first?.name ?: "None"} · ${resolvedActive?.second?.modelId ?: activeModelId}",
+                style = MaterialTheme.typography.titleSmall,
+                fontFamily = FontFamily.Monospace,
+                color = colors.foreground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -419,14 +445,22 @@ private fun ProvidersAndModelsTab(
                     (selectedPreset.sampleModels + catModels).distinct()
                 }
             if (sampleChips.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     sampleChips.forEach { sampleId ->
-                        val isPicked = customModel.trim() == sampleId
+                        val isPicked = customModel.trim().equals(sampleId, ignoreCase = true)
+                        val existingForPreset =
+                            providers.firstOrNull { it.name.equals(selectedPreset.displayName, ignoreCase = true) }
                         Surface(
-                            modifier = Modifier.clickable { customModel = sampleId },
+                            modifier =
+                                Modifier.clickable {
+                                    customModel = sampleId
+                                    if (existingForPreset != null && apiKey.isNotBlank()) {
+                                        coordinator.selectModel(existingForPreset.id.toString(), sampleId)
+                                    }
+                                },
                             shape = RoundedCornerShape(6.dp),
                             color = if (isPicked) colors.accentMuted else colors.secondary,
                             border = BorderStroke(1.dp, if (isPicked) colors.accent else colors.border),
@@ -567,7 +601,7 @@ private fun ProvidersAndModelsTab(
             }
         var modelFilter by remember(provider.id) { mutableStateOf("") }
         val filteredModels =
-            remember(provider.models, modelFilter, activeModelId) {
+            remember(provider.models, modelFilter) {
                 val base =
                     if (modelFilter.isBlank()) provider.models
                     else
@@ -575,7 +609,7 @@ private fun ProvidersAndModelsTab(
                             it.modelId.contains(modelFilter, ignoreCase = true) ||
                                 it.displayName.contains(modelFilter, ignoreCase = true)
                         }
-                base.sortedByDescending { it.modelId == activeModelId }
+                base.take(if (modelFilter.isBlank()) 40 else 80)
             }
         Surface(
             shape = RoundedCornerShape(10.dp),
@@ -636,15 +670,18 @@ private fun ProvidersAndModelsTab(
                     )
                 }
 
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     filteredModels.forEach { m ->
-                        val selected = isProvActive && m.modelId == activeModelId
+                        val selected = isProvActive && m.modelId.equals(activeModelId, ignoreCase = true)
                         Surface(
                             modifier =
-                                Modifier.clickable { coordinator.selectModel(provider.id.toString(), m.modelId) },
+                                Modifier.clickable {
+                                    selectedPreset = configState.presetForProvider(provider)
+                                    coordinator.selectModel(provider.id.toString(), m.modelId)
+                                },
                             shape = RoundedCornerShape(6.dp),
                             color = if (selected) colors.accent else colors.secondary,
                         ) {

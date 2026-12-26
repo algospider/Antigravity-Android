@@ -15,6 +15,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -109,6 +111,7 @@ fun SetupGuideSheet(
     initialStep: SetupGuideStep = SetupGuideStep.WELCOME,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
+    onHideTemporarily: () -> Unit = onDismiss,
 ) {
     val colors = LocalAntigravityColors.current
     val context = LocalContext.current
@@ -120,6 +123,7 @@ fun SetupGuideSheet(
     val sandboxStatus by coordinator.terminalRuntime.sandboxStatus.collectAsState()
     val sandboxMsg by coordinator.terminalRuntime.sandboxStatusMessage.collectAsState()
     val backendSummary by coordinator.terminalRuntime.backendSummary.collectAsState()
+    val installedToolchains by coordinator.terminalRuntime.installedToolchains.collectAsState()
 
     var currentStep by remember(initialStep) { mutableStateOf(initialStep) }
     var permissionPromptNote by remember { mutableStateOf<String?>(null) }
@@ -416,12 +420,22 @@ fun SetupGuideSheet(
                                 sandboxStatus = sandboxStatus,
                                 sandboxMsg = sandboxMsg,
                                 backendSummary = backendSummary,
-                                onInstallUbuntu = { coordinator.terminalRuntime.installUbuntuSandbox() },
-                                onRepairUbuntu = { coordinator.terminalRuntime.resetAndReinstallSandbox() },
-                                onInstallPreset = { preset ->
-                                    coordinator.terminalRuntime.installLinuxDevTools(preset)
-                                    finishAndClose()
+                                installedToolchains = installedToolchains,
+                                onInstallUbuntu = {
+                                    coordinator.startSetupUbuntuInstall(
+                                        watchInTerminal = true,
+                                        isDesktopLayout = isDesktopLayout,
+                                    )
+                                    onHideTemporarily()
+                                },
+                                onRepairUbuntu = {
+                                    coordinator.terminalRuntime.resetAndReinstallSandbox()
                                     coordinator.selectDestination(StudioDestination.TERMINAL)
+                                    onHideTemporarily()
+                                },
+                                onInstallPreset = { preset ->
+                                    coordinator.startSetupToolchainInstall(preset, isDesktopLayout = isDesktopLayout)
+                                    onHideTemporarily()
                                 },
                                 onOpenTerminal = {
                                     finishAndClose()
@@ -815,6 +829,7 @@ private fun PermissionsStepContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AiProviderStepContent(
     coordinator: StudioCoordinator,
@@ -828,7 +843,12 @@ private fun AiProviderStepContent(
 ) {
     val colors = LocalAntigravityColors.current
     val guides = remember { DeviceSetupCatalog.providerGuides() }
-    var selectedGuide by remember { mutableStateOf(guides.first()) }
+    var selectedGuide by remember {
+        val activeProv = providers.firstOrNull { it.id.toString() == activeProviderId }
+        val matched =
+            activeProv?.let { p -> guides.firstOrNull { g -> g.preset.displayName.equals(p.name, ignoreCase = true) } }
+        mutableStateOf(matched ?: guides.first())
+    }
     val preset = selectedGuide.preset
 
     var apiKey by
@@ -856,7 +876,7 @@ private fun AiProviderStepContent(
             mutableStateOf(url)
         }
     var modelId by
-        remember(preset) {
+        remember(preset, activeProviderId, activeModelId) {
             val existing = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
             val chosen =
                 if (existing != null && existing.id.toString() == activeProviderId && activeModelId.isNotBlank()) {
@@ -973,6 +993,40 @@ private fun AiProviderStepContent(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            val existingForPreset = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
+            val quickChoices =
+                remember(preset, existingForPreset?.models) {
+                    (preset.sampleModels + existingForPreset?.models.orEmpty().map { it.modelId }).distinct().take(12)
+                }
+            if (quickChoices.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    quickChoices.forEach { mId ->
+                        val picked = modelId.trim().equals(mId, ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (picked) colors.accentMuted else colors.secondary,
+                            border = BorderStroke(1.dp, if (picked) colors.accent else colors.border),
+                            onClick = {
+                                modelId = mId
+                                if (existingForPreset != null && apiKey.isNotBlank()) {
+                                    coordinator.selectModel(existingForPreset.id.toString(), mId)
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = mId,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (picked) colors.accent else colors.secondaryForeground,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
                 value = baseUrl,
                 onValueChange = { baseUrl = it },
@@ -1016,6 +1070,7 @@ private fun LinuxTerminalStepContent(
     sandboxStatus: SandboxStatus,
     sandboxMsg: String?,
     backendSummary: String,
+    installedToolchains: Set<LinuxToolchainPreset>,
     onInstallUbuntu: () -> Unit,
     onRepairUbuntu: () -> Unit,
     onInstallPreset: (LinuxToolchainPreset) -> Unit,
@@ -1113,13 +1168,14 @@ private fun LinuxTerminalStepContent(
 
     Text(
         text =
-            if (sandboxStatus == SandboxStatus.READY) "Optional 1-Tap Toolkits (Install Inside Terminal)"
+            if (sandboxStatus == SandboxStatus.READY) "Optional 1-Tap Toolkits (Auto-Returns After Install)"
             else "Included Toolkits (Available Once Installed)",
         style = MaterialTheme.typography.titleSmall,
         color = colors.foreground,
     )
 
     LinuxToolchainPreset.entries.forEach { preset ->
+        val isInstalled = preset in installedToolchains
         Surface(shape = RoundedCornerShape(10.dp), color = colors.card, border = BorderStroke(1.dp, colors.border)) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -1127,7 +1183,23 @@ private fun LinuxTerminalStepContent(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(preset.label, style = MaterialTheme.typography.titleSmall, color = colors.foreground)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(preset.label, style = MaterialTheme.typography.titleSmall, color = colors.foreground)
+                        if (isInstalled) {
+                            Surface(shape = RoundedCornerShape(4.dp), color = colors.success.copy(alpha = 0.14f)) {
+                                Text(
+                                    text = "Installed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontSize = 10.sp,
+                                    color = colors.success,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
                     Text(
                         preset.subtitle,
                         style = MaterialTheme.typography.bodySmall,
@@ -1140,7 +1212,7 @@ private fun LinuxTerminalStepContent(
                     shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    Text("Install", fontSize = 12.sp)
+                    Text(if (isInstalled) "Reinstall" else "Install", fontSize = 12.sp)
                 }
             }
         }

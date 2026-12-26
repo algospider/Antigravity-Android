@@ -48,6 +48,7 @@ if [ -n "${PROOT_RS_BIN:-}" ] && [ -x "${PROOT_RS_BIN}" ] && [ -n "${PROOT_LOADE
         set -- "$@" "--bind=${WORKSPACE}:${WORKSPACE}"
     fi
     [ -n "${PRIVATE_DIR:-}" ] && [ -d "${PRIVATE_DIR}" ] && set -- "$@" "--bind=${PRIVATE_DIR}:${PRIVATE_DIR}"
+    [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ] && set -- "$@" "--bind=${TMPDIR}:${TMPDIR}"
     [ -e /proc/self/fd ] && set -- "$@" "--bind=/proc/self/fd:/dev/fd"
     set -- "$@" "--bind=/dev/urandom:/dev/random"
     set -- "$@" "--bind=$EXT_HOME:/home"

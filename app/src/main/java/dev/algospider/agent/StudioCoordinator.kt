@@ -39,6 +39,7 @@ import dev.algospider.agent.llm.providers.registry.ModelsDevCatalog.toProviderMo
 import dev.algospider.agent.mcp.DynamicMcpClient
 import dev.algospider.agent.mcp.McpServerProfile
 import dev.algospider.agent.mcp.McpTransportKind
+import dev.algospider.agent.terminal.runtime.LinuxToolchainPreset
 import dev.algospider.agent.terminal.runtime.ModuleRunner
 import dev.algospider.agent.terminal.runtime.RunnableModuleTarget
 import dev.algospider.agent.terminal.runtime.TerminalRuntime
@@ -86,6 +87,13 @@ data class CodeEditorBuffer(
     val isDirty: Boolean
         get() = savedText != draftText
 }
+
+data class PendingSetupTerminalTask(
+    val label: String,
+    val isRunning: Boolean = true,
+    val exitCode: Int? = null,
+    val returnStepIndex: Int = 3,
+)
 
 class StudioCoordinator(
     val configStore: StudioConfigStore,
@@ -153,6 +161,12 @@ class StudioCoordinator(
 
     private val _permissions = MutableStateFlow<PermissionStatusSnapshot?>(null)
     val permissions: StateFlow<PermissionStatusSnapshot?> = _permissions.asStateFlow()
+
+    private val _pendingSetupTask = MutableStateFlow<PendingSetupTerminalTask?>(null)
+    val pendingSetupTask: StateFlow<PendingSetupTerminalTask?> = _pendingSetupTask.asStateFlow()
+
+    private val _returnToSetupGuideStep = MutableStateFlow<Int?>(null)
+    val returnToSetupGuideStep: StateFlow<Int?> = _returnToSetupGuideStep.asStateFlow()
 
     fun refreshPermissions(context: android.content.Context) {
         _permissions.value = AndroidPermissionsManager.inspect(context)
@@ -502,6 +516,90 @@ class StudioCoordinator(
 
     fun completeSetupGuide() = scope.launch { configStore.update { it.copy(hasCompletedSetupGuide = true) } }
 
+    fun startSetupToolchainInstall(preset: LinuxToolchainPreset, isDesktopLayout: Boolean) {
+        _pendingSetupTask.value =
+            PendingSetupTerminalTask(label = preset.label, isRunning = true, exitCode = null, returnStepIndex = 3)
+        if (isDesktopLayout) {
+            selectDesktopDock(DockPanel.TERMINAL)
+        } else {
+            _activeDestination.value = StudioDestination.TERMINAL
+        }
+        terminalRuntime.installLinuxDevTools(preset) { exitCode ->
+            if (exitCode == 0) {
+                _pendingSetupTask.value = null
+                if (!isDesktopLayout) {
+                    _activeDestination.value = StudioDestination.MISSION
+                }
+                _returnToSetupGuideStep.value = 3
+                _toastBanner.value = "Installed ${preset.label} successfully!"
+            } else {
+                _pendingSetupTask.value =
+                    PendingSetupTerminalTask(
+                        label = preset.label,
+                        isRunning = false,
+                        exitCode = exitCode,
+                        returnStepIndex = 3,
+                    )
+            }
+        }
+    }
+
+    fun startSetupUbuntuInstall(watchInTerminal: Boolean, isDesktopLayout: Boolean) {
+        if (watchInTerminal) {
+            _pendingSetupTask.value =
+                PendingSetupTerminalTask(
+                    label = "Ubuntu 24.04 Linux",
+                    isRunning = true,
+                    exitCode = null,
+                    returnStepIndex = 3,
+                )
+            if (isDesktopLayout) {
+                selectDesktopDock(DockPanel.TERMINAL)
+            } else {
+                _activeDestination.value = StudioDestination.TERMINAL
+            }
+        }
+        terminalRuntime.installUbuntuSandbox { ready ->
+            if (watchInTerminal) {
+                if (ready) {
+                    _pendingSetupTask.value = null
+                    if (!isDesktopLayout) {
+                        _activeDestination.value = StudioDestination.MISSION
+                    }
+                    _returnToSetupGuideStep.value = 3
+                    _toastBanner.value = "Ubuntu Linux installed and ready!"
+                } else {
+                    _pendingSetupTask.value =
+                        PendingSetupTerminalTask(
+                            label = "Ubuntu 24.04 Linux",
+                            isRunning = false,
+                            exitCode = 1,
+                            returnStepIndex = 3,
+                        )
+                }
+            }
+        }
+    }
+
+    fun returnToSetupGuideFromTerminal(isDesktopLayout: Boolean) {
+        val step = _pendingSetupTask.value?.returnStepIndex ?: 3
+        if (_pendingSetupTask.value?.isRunning != true) {
+            _pendingSetupTask.value = null
+        }
+        if (!isDesktopLayout) {
+            _activeDestination.value = StudioDestination.MISSION
+        }
+        _returnToSetupGuideStep.value = step
+    }
+
+    fun consumeReturnToSetupGuide() {
+        _returnToSetupGuideStep.value = null
+    }
+
+    fun dismissPendingSetupTask() {
+        _pendingSetupTask.value = null
+    }
+
     fun setMode(mode: AgentMode) = scope.launch { configStore.update { it.copy(defaultMode = mode) } }
 
     fun setPolicy(policy: AutonomyPolicy) =
@@ -565,7 +663,10 @@ class StudioCoordinator(
         }
 
     fun selectModel(providerId: String, modelId: String) =
-        scope.launch { configStore.update { it.copy(activeProviderId = providerId, activeModelId = modelId) } }
+        scope.launch {
+            configStore.update { cfg -> cfg.withSelectedModel(providerId, modelId) }
+            _toastBanner.value = "Active model: $modelId"
+        }
 
     private fun normalizeBaseUrl(kind: ProviderPresetKind, rawUrl: String): String =
         when (kind) {
@@ -791,18 +892,40 @@ class StudioCoordinator(
                     _modelFetchStatus.value = "${normalizedSetting.name} returned 0 models."
                 } else {
                     configStore.update { cfg ->
+                        val isActiveProvider = cfg.activeProviderId == normalizedSetting.id.toString()
+                        val preservedActive =
+                            if (isActiveProvider && cfg.activeModelId.isNotBlank()) {
+                                val existingModel =
+                                    fetched.firstOrNull { it.modelId.equals(cfg.activeModelId, ignoreCase = true) }
+                                existingModel
+                                    ?: Model(
+                                        modelId = cfg.activeModelId,
+                                        displayName = cfg.activeModelId,
+                                        abilities = inferAbilities(cfg.activeModelId),
+                                    )
+                            } else {
+                                null
+                            }
+                        val mergedFetched =
+                            if (
+                                preservedActive != null &&
+                                    fetched.none { it.modelId.equals(preservedActive.modelId, ignoreCase = true) }
+                            ) {
+                                listOf(preservedActive) + fetched
+                            } else {
+                                fetched
+                            }
                         val updated =
                             cfg.providers.map { p ->
                                 if (p.id == normalizedSetting.id) {
-                                    normalizedSetting.copyProvider(models = fetched)
+                                    normalizedSetting.copyProvider(models = mergedFetched)
                                 } else {
                                     p
                                 }
                             }
-                        val isActiveProvider = cfg.activeProviderId == normalizedSetting.id.toString()
                         val nextActiveModel =
                             if (isActiveProvider && cfg.activeModelId.isBlank()) {
-                                fetched.first().modelId
+                                mergedFetched.first().modelId
                             } else {
                                 cfg.activeModelId
                             }

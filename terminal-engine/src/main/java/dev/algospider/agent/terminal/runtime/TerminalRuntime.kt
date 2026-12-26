@@ -123,10 +123,16 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private val _backendSummary = MutableStateFlow(computeBackendSummary(allowBlockingProbe = false))
     val backendSummary: StateFlow<String> = _backendSummary.asStateFlow()
 
+    private val _installedToolchains = MutableStateFlow(scanInstalledToolchains())
+    val installedToolchains: StateFlow<Set<LinuxToolchainPreset>> = _installedToolchains.asStateFlow()
+
+    @Volatile private var pendingSandboxInstallCallback: ((Boolean) -> Unit)? = null
+
     init {
         scope.launch {
             runCatching { installer.probeProotSupport() }
             _backendSummary.value = computeBackendSummary(allowBlockingProbe = true)
+            _installedToolchains.value = scanInstalledToolchains()
         }
     }
 
@@ -167,14 +173,21 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                         _tabs.value.map { if (it.id == entry.key) it.copy(isRunning = false, exitCode = code) else it }
                 }
                 if (wasSetup) {
-                    if (TerminalPaths.isSandboxReady(appContext)) {
+                    val ready = TerminalPaths.isSandboxReady(appContext)
+                    if (ready) {
                         _sandboxStatus.value = SandboxStatus.READY
                         _sandboxStatusMessage.value = "Ubuntu Linux ready (${computeProotLabel()})"
                         _preferredMode.value = ShellMode.UBUNTU_PROOT
                         _backendSummary.value = computeBackendSummary()
+                        _installedToolchains.value = scanInstalledToolchains()
                     } else {
                         _sandboxStatus.value = SandboxStatus.FAILED
                         _sandboxStatusMessage.value = "Linux sandbox setup did not complete. Host shell remains ready."
+                    }
+                    val cb = pendingSandboxInstallCallback
+                    pendingSandboxInstallCallback = null
+                    if (cb != null) {
+                        scope.launch(Dispatchers.Main) { cb(ready) }
                     }
                 }
             }
@@ -326,6 +339,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         title: String = command.trim().take(24),
         workDir: File = activeWorkspaceProvider(),
         preferUbuntu: Boolean = true,
+        onCommandCompleted: ((Int) -> Unit)? = null,
     ): TerminalSession {
         val targetMode =
             if (preferUbuntu && TerminalPaths.isSandboxReady(appContext)) ShellMode.UBUNTU_PROOT
@@ -337,12 +351,50 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val interactiveTail =
             if (targetMode == ShellMode.UBUNTU_PROOT) "exec /bin/bash --rcfile \"\$LOCAL/bin/init\" -i"
             else "exec /system/bin/sh -i"
-        return createTab(
-            mode = targetMode,
-            customTitle = title,
-            workDirOverride = workDir,
-            startupCommand = "$command; __rc=\$?; echo; echo \"[Done exit=\$__rc]\"; $interactiveTail",
-        )
+        val sentinelFile =
+            if (onCommandCompleted != null) {
+                File(
+                        TerminalPaths.tmpDir(appContext).apply { mkdirs() },
+                        "ag_done_${UUID.randomUUID().toString().take(8)}.rc",
+                    )
+                    .also { runCatching { it.delete() } }
+            } else {
+                null
+            }
+        val startupCmd =
+            if (sentinelFile != null) {
+                val p = sentinelFile.absolutePath.replace("'", "'\"'\"'")
+                "$command; __rc=\$?; printf '%s\\n' \"\$__rc\" > '$p'; echo; echo \"[Done exit=\$__rc]\"; $interactiveTail"
+            } else {
+                "$command; __rc=\$?; echo; echo \"[Done exit=\$__rc]\"; $interactiveTail"
+            }
+        val session =
+            createTab(mode = targetMode, customTitle = title, workDirOverride = workDir, startupCommand = startupCmd)
+        if (sentinelFile != null && onCommandCompleted != null) {
+            scope.launch {
+                val maxPolls = 1800 * 4 // 30 minutes max watcher
+                var exitCode: Int? = null
+                for (i in 0 until maxPolls) {
+                    if (sentinelFile.isFile) {
+                        val raw = runCatching { sentinelFile.readText().trim() }.getOrNull()
+                        if (!raw.isNullOrEmpty()) {
+                            exitCode = raw.toIntOrNull() ?: 0
+                            break
+                        }
+                    }
+                    if (!session.isRunning && i > 8) {
+                        exitCode = session.exitStatus
+                        break
+                    }
+                    delay(250)
+                }
+                runCatching { sentinelFile.delete() }
+                _installedToolchains.value = scanInstalledToolchains()
+                val resolvedCode = exitCode ?: -1
+                withContext(Dispatchers.Main) { onCommandCompleted(resolvedCode) }
+            }
+        }
+        return session
     }
 
     fun restartTab(tabId: String) {
@@ -423,7 +475,10 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         attachedTerminalView?.get()?.scrollToTranscriptLine(externalRow)
     }
 
-    fun installUbuntuSandbox() {
+    fun installUbuntuSandbox(onSetupCompleted: ((Boolean) -> Unit)? = null) {
+        if (onSetupCompleted != null) {
+            pendingSandboxInstallCallback = onSetupCompleted
+        }
         if (
             _sandboxStatus.value == SandboxStatus.DOWNLOADING_HELPERS ||
                 _sandboxStatus.value == SandboxStatus.EXTRACTING_ROOTFS
@@ -524,9 +579,43 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
     }
 
-    fun installLinuxDevTools(preset: LinuxToolchainPreset = LinuxToolchainPreset.CORE_DEV) {
+    fun refreshInstalledToolchains() {
+        _installedToolchains.value = scanInstalledToolchains()
+    }
+
+    private fun scanInstalledToolchains(): Set<LinuxToolchainPreset> {
+        if (!TerminalPaths.isSandboxReady(appContext)) return emptySet()
+        val sb = TerminalPaths.sandboxDir(appContext)
+        return buildSet {
+            if (
+                File(sb, "usr/bin/git").exists() &&
+                    (File(sb, "usr/bin/python3").exists() || File(sb, "usr/bin/gcc").exists())
+            ) {
+                add(LinuxToolchainPreset.CORE_DEV)
+            }
+            if (File(sb, "usr/bin/vulkaninfo").exists() && File(sb, "usr/bin/clinfo").exists()) {
+                add(LinuxToolchainPreset.GPU_COMPUTE)
+            }
+            if (
+                File(sb, "usr/bin/pip3").exists() &&
+                    (File(sb, "usr/bin/pytest").exists() || File(sb, "usr/lib/python3/dist-packages/numpy").exists())
+            ) {
+                add(LinuxToolchainPreset.PYTHON_LIBRARIES)
+            }
+            if (File(sb, "usr/bin/go").exists() && File(sb, "usr/bin/rustc").exists()) {
+                add(LinuxToolchainPreset.GO_RUST)
+            }
+        }
+    }
+
+    fun installLinuxDevTools(
+        preset: LinuxToolchainPreset = LinuxToolchainPreset.CORE_DEV,
+        onCommandCompleted: ((Int) -> Unit)? = null,
+    ) {
         if (!TerminalPaths.isSandboxReady(appContext)) {
-            installUbuntuSandbox()
+            installUbuntuSandbox { ready ->
+                if (ready) installLinuxDevTools(preset, onCommandCompleted) else onCommandCompleted?.invoke(-1)
+            }
             return
         }
         _preferredMode.value = ShellMode.UBUNTU_PROOT
@@ -538,7 +627,12 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 LinuxToolchainPreset.PYTHON_LIBRARIES -> "python-libs"
                 LinuxToolchainPreset.GO_RUST -> "go-rust"
             }
-        runInInteractiveTab(preset.command, title = tabTitle, preferUbuntu = true)
+        runInInteractiveTab(
+            preset.command,
+            title = tabTitle,
+            preferUbuntu = true,
+            onCommandCompleted = onCommandCompleted,
+        )
     }
 
     suspend fun startBackgroundServer(

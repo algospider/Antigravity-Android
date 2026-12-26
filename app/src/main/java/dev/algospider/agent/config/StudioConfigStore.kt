@@ -202,16 +202,69 @@ data class StudioConfigState(
                 ?: providers.firstOrNull { it.enabled && hasCredentials(it) }
                 ?: providers.firstOrNull { it.enabled }
                 ?: return null
+        val requestedModelId = activeModelId.trim()
         val model =
-            prov.models.firstOrNull { it.modelId == activeModelId }
-                ?: prov.models.firstOrNull()
-                ?: Model(
-                    modelId = activeModelId.ifBlank { "gemini-2.5-flash" },
-                    displayName = activeModelId.ifBlank { "gemini-2.5-flash" },
-                    abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
-                )
+            if (requestedModelId.isNotBlank()) {
+                prov.models.firstOrNull { it.modelId.equals(requestedModelId, ignoreCase = true) }
+                    ?: Model(
+                        modelId = requestedModelId,
+                        displayName = requestedModelId,
+                        abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                    )
+            } else {
+                prov.models.firstOrNull()
+                    ?: Model(
+                        modelId = "gemini-2.5-flash",
+                        displayName = "gemini-2.5-flash",
+                        abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                    )
+            }
         return prov to model
     }
+
+    fun withSelectedModel(providerId: String, modelId: String): StudioConfigState {
+        val cleanModel = modelId.trim()
+        if (cleanModel.isEmpty()) return this
+        val target = providers.firstOrNull { it.id.toString() == providerId } ?: return this
+        val modelObj =
+            target.models.firstOrNull { it.modelId.equals(cleanModel, ignoreCase = true) }
+                ?: Model(
+                    modelId = cleanModel,
+                    displayName = cleanModel,
+                    abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                )
+        val updatedProviders =
+            providers.map { prov ->
+                if (prov.id == target.id) {
+                    val mergedModels =
+                        if (prov.models.any { it.modelId.equals(cleanModel, ignoreCase = true) }) {
+                            prov.models
+                        } else {
+                            listOf(modelObj) + prov.models
+                        }
+                    when (prov) {
+                        is ProviderSetting.Google -> prov.copy(enabled = true, models = mergedModels)
+                        is ProviderSetting.Claude -> prov.copy(enabled = true, models = mergedModels)
+                        is ProviderSetting.OpenAI -> prov.copy(enabled = true, models = mergedModels)
+                    }
+                } else {
+                    prov
+                }
+            }
+        return copy(
+            providers = updatedProviders,
+            activeProviderId = target.id.toString(),
+            activeModelId = modelObj.modelId,
+        )
+    }
+
+    fun presetForProvider(provider: ProviderSetting): ProviderPreset =
+        ProviderPreset.entries.firstOrNull { it.displayName.equals(provider.name, ignoreCase = true) }
+            ?: when (provider) {
+                is ProviderSetting.Google -> ProviderPreset.GEMINI
+                is ProviderSetting.Claude -> ProviderPreset.CLAUDE
+                is ProviderSetting.OpenAI -> ProviderPreset.OPENAI
+            }
 
     fun resolveFallbackProviderAndModel(primary: ProviderSetting): Pair<ProviderSetting, Model>? {
         val prov = providers.firstOrNull { it.id != primary.id && it.enabled && hasCredentials(it) } ?: return null

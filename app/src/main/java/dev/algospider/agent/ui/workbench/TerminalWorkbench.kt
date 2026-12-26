@@ -105,6 +105,8 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
     val backgroundServers by runtime.backgroundServers.collectAsState()
     val activeWorkspace by coordinator.workspaceStore.activeWorkspace.collectAsState()
     val permissionSnap by coordinator.permissions.collectAsState()
+    val pendingSetupTask by coordinator.pendingSetupTask.collectAsState()
+    val installedToolchains by runtime.installedToolchains.collectAsState()
 
     var ctrlSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
@@ -331,14 +333,28 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                         ShellModeChip("Tools ▾", false) { showToolchainMenu = true }
                         DropdownMenu(expanded = showToolchainMenu, onDismissRequest = { showToolchainMenu = false }) {
                             LinuxToolchainPreset.entries.forEach { preset ->
+                                val isInstalled = preset in installedToolchains
                                 DropdownMenuItem(
                                     text = {
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text(
-                                                preset.label,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = colors.foreground,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    preset.label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.foreground,
+                                                )
+                                                if (isInstalled) {
+                                                    Text(
+                                                        "✓ Installed",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontSize = 10.sp,
+                                                        color = colors.success,
+                                                    )
+                                                }
+                                            }
                                             Text(
                                                 preset.subtitle,
                                                 style = MaterialTheme.typography.bodySmall,
@@ -461,6 +477,59 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                                         )
                                     }
                                 },
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.border)
+
+            if (pendingSetupTask != null) {
+                val task = pendingSetupTask!!
+                val bannerTint = if (task.isRunning) colors.accent else colors.warning
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(bannerTint.copy(alpha = 0.12f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text =
+                            if (task.isRunning) {
+                                "Setup running: ${task.label} · Auto-returning when complete"
+                            } else {
+                                "${task.label} finished (exit ${task.exitCode ?: -1}) · Inspect output above"
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.foreground,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = bannerTint,
+                        onClick = { coordinator.returnToSetupGuideFromTerminal(isDesktopLayout) },
+                    ) {
+                        Text(
+                            text = "Back to Setup",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onAccent,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        )
+                    }
+                    if (!task.isRunning) {
+                        IconButton(
+                            onClick = { coordinator.dismissPendingSetupTask() },
+                            modifier = Modifier.size(22.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Close,
+                                contentDescription = "Dismiss",
+                                tint = colors.mutedForeground,
+                                modifier = Modifier.size(14.dp),
                             )
                         }
                     }

@@ -158,4 +158,58 @@ class StudioConfigAndPermissionsTest {
         assertThat(DeviceSetupCatalog.starterPrompts()).hasSize(3)
         assertThat(DeviceSetupCatalog.quickTroubleshootingTips()).hasSize(4)
     }
+
+    @Test
+    fun `withSelectedModel switches provider and custom or fetched models reliably without reverting`() {
+        val gemini =
+            ProviderSetting.Google(
+                name = "Google Gemini",
+                apiKey = "gem-key",
+                enabled = true,
+                models = listOf(Model(modelId = "gemini-2.5-flash", displayName = "Gemini 2.5 Flash")),
+            )
+        val nvidia =
+            ProviderSetting.OpenAI(
+                name = "NVIDIA NIM",
+                apiKey = "nv-key",
+                baseUrl = "https://integrate.api.nvidia.com/v1",
+                enabled = false,
+                models =
+                    listOf(
+                        Model(modelId = "nvidia/nemotron-3-ultra-550b-a55b", displayName = "Nemotron 3 Ultra"),
+                        Model(modelId = "deepseek-ai/deepseek-r1", displayName = "DeepSeek R1"),
+                    ),
+            )
+        val initial =
+            StudioConfigState(
+                providers = listOf(gemini, nvidia),
+                activeProviderId = gemini.id.toString(),
+                activeModelId = "gemini-2.5-flash",
+            )
+
+        // 1. Switch to second provider and second model in its list
+        val switchedToDeepSeek = initial.withSelectedModel(nvidia.id.toString(), "deepseek-ai/deepseek-r1")
+        val resolved1 = switchedToDeepSeek.resolveActiveProviderAndModel()!!
+        assertThat(resolved1.first.id).isEqualTo(nvidia.id)
+        assertThat(resolved1.first.enabled).isTrue()
+        assertThat(resolved1.second.modelId).isEqualTo("deepseek-ai/deepseek-r1")
+
+        // 2. Switch to a brand new custom model not previously inside prov.models
+        val switchedToCustom =
+            switchedToDeepSeek.withSelectedModel(nvidia.id.toString(), "qwen/qwen3-coder-480b-a35b-instruct")
+        val resolved2 = switchedToCustom.resolveActiveProviderAndModel()!!
+        assertThat(resolved2.first.id).isEqualTo(nvidia.id)
+        assertThat(resolved2.second.modelId).isEqualTo("qwen/qwen3-coder-480b-a35b-instruct")
+
+        // 3. Even if activeModelId was explicitly set but isn't present in prov.models, resolve keeps it
+        val stripped =
+            switchedToCustom.copy(
+                providers = listOf(gemini, nvidia.copy(enabled = true, models = listOf(nvidia.models.first())))
+            )
+        val resolved3 = stripped.resolveActiveProviderAndModel()!!
+        assertThat(resolved3.second.modelId).isEqualTo("qwen/qwen3-coder-480b-a35b-instruct")
+
+        assertThat(initial.presetForProvider(nvidia)).isEqualTo(ProviderPreset.NVIDIA)
+        assertThat(initial.presetForProvider(gemini)).isEqualTo(ProviderPreset.GEMINI)
+    }
 }
