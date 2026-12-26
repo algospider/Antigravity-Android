@@ -296,7 +296,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             }
 
         val session =
-            TerminalSession(shellExe, workDir.absolutePath, shellArgs, env, 4000, sessionClient).apply {
+            TerminalSession(shellExe, workDir.absolutePath, shellArgs, env, 10_000, sessionClient).apply {
                 mSessionName = title
             }
 
@@ -728,12 +728,18 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     private fun computeBackendSummary(): String {
+        val cpuCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
         val ptyKind = if (JNI.isUsingRustBackend()) "rustix PTY" else "NDK PTY"
         val prootKind = computeProotLabel()
-        return "$ptyKind · $prootKind"
+        return "$ptyKind · $prootKind · ${cpuCount}c"
     }
 
-    private fun computeProotLabel(): String = if (TerminalPaths.hasNativeProotRs(appContext)) "proot-rs" else "c-proot"
+    private fun computeProotLabel(): String =
+        if (TerminalPaths.hasNativeProotRs(appContext)) {
+            if (installer.isProotRsSeccompSupported()) "proot-rs (seccomp)" else "proot-rs"
+        } else {
+            "c-proot"
+        }
 
     private fun hasStorageAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -795,6 +801,33 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             File(aptConfD, "99proot-sandbox").writeText("APT::Sandbox::User \"root\";\n")
             File(aptConfD, "99norecommends")
                 .writeText("APT::Install-Recommends \"false\";\nAPT::Install-Suggests \"false\";\n")
+            File(aptConfD, "99fast-android")
+                .writeText(
+                    """
+                    Acquire::Queue-Mode "host";
+                    Acquire::Retries "3";
+                    Acquire::Languages "none";
+                    Acquire::http::Pipeline-Depth "5";
+                    DPkg::Options { "--force-unsafe-io"; "--force-confold"; };
+                    """
+                        .trimIndent() + "\n"
+                )
+            val dpkgCfgD = File(sandbox, "etc/dpkg/dpkg.cfg.d").apply { mkdirs() }
+            File(dpkgCfgD, "01-fast-android")
+                .writeText(
+                    """
+                    force-unsafe-io
+                    path-exclude=/usr/share/doc/*
+                    path-exclude=/usr/share/man/*
+                    path-exclude=/usr/share/groff/*
+                    path-exclude=/usr/share/info/*
+                    path-exclude=/usr/share/lintian/*
+                    path-exclude=/usr/share/linda/*
+                    path-exclude=/usr/share/locale/*
+                    path-include=/usr/share/locale/en*
+                    """
+                        .trimIndent() + "\n"
+                )
 
             val pipConf = File(sandbox, "etc/pip.conf")
             if (!pipConf.exists()) {
@@ -833,9 +866,29 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 exec "/usr/bin/${'$'}{0##*/}" "${'$'}@"
                 """
                     .trimIndent() + "\n"
+            val fastExec =
+                """
+                #!/bin/sh
+                db=/var/lib/dpkg
+                if [ -d "${'$'}db" ]; then
+                    for f in "${'$'}db"/.l2s.*; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
+                    for f in "${'$'}db"/*-old "${'$'}db"/*-new; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
+                    for f in "${'$'}db"/.l2s.*.*; do
+                        [ -f "${'$'}f" ] || continue
+                        b=${'$'}{f##*/}
+                        [ -e "${'$'}db/${'$'}{b%.*}" ] || rm -f "${'$'}f" 2>/dev/null
+                    done
+                fi
+                bin="/usr/bin/${'$'}{0##*/}"
+                if [ -x /usr/bin/eatmydata ] && [ "${'$'}{ANTIGRAVITY_NO_EATMYDATA:-0}" != "1" ]; then
+                    exec /usr/bin/eatmydata "${'$'}bin" "${'$'}@"
+                fi
+                exec "${'$'}bin" "${'$'}@"
+                """
+                    .trimIndent() + "\n"
             listOf("dpkg", "apt", "apt-get").forEach { toolName ->
                 File(usrLocalBin, toolName).apply {
-                    writeText(l2sWrap)
+                    writeText(fastExec)
                     setExecutable(true, false)
                 }
             }
@@ -843,8 +896,9 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
     }
 
-    private fun buildProotGuestEnvPairs(workDir: File, localDir: File): List<String> =
-        listOf(
+    private fun buildProotGuestEnvPairs(workDir: File, localDir: File, seccompFast: Boolean = true): List<String> {
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
+        return listOf(
             "HOME=/home",
             "USER=root",
             "LANG=C.UTF-8",
@@ -853,7 +907,14 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             "COLORTERM=truecolor",
             "DEBIAN_FRONTEND=noninteractive",
             "APT_LISTCHANGES_FRONTEND=none",
+            "MAKEFLAGS=-j$cpuCores",
+            "CMAKE_BUILD_PARALLEL_LEVEL=$cpuCores",
+            "CARGO_BUILD_JOBS=$cpuCores",
+            "GOMAXPROCS=$cpuCores",
+            "NINJA_STATUS=[%f/%t] ",
+            "UV_THREADPOOL_SIZE=${if (seccompFast) 4 else 1}",
             "PIP_BREAK_SYSTEM_PACKAGES=1",
+            "PIP_PREFER_BINARY=1",
             "PIP_ROOT_USER_ACTION=ignore",
             "PIP_DISABLE_PIP_VERSION_CHECK=1",
             "PYTHONUNBUFFERED=1",
@@ -871,6 +932,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             "WORKSPACE=${workDir.absolutePath}",
             "WKDIR=${workDir.absolutePath}",
         )
+    }
 
     private fun buildProotProcessBuilder(workDir: File, command: String): ProcessBuilder {
         installer.stageAssets()
@@ -885,10 +947,11 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val prootRs = TerminalPaths.prootRsBinary(appContext)
         val prootLoader = TerminalPaths.prootRsLoader(appContext)
         val storageAllowed = hasStorageAccess()
-        val guestEnv = buildProotGuestEnvPairs(workDir, localDir)
 
         if (prootRs != null && prootLoader != null) {
-            // Fast Rust proot-rs path (W^X safe from nativeLibraryDir, ~18x faster syscalls)
+            val seccompFast = installer.isProotRsSeccompSupported()
+            val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = seccompFast)
+            // Fast Rust proot-rs path (W^X safe from nativeLibraryDir, Seccomp BPF fast-path when supported)
             val args = mutableListOf(prootRs.absolutePath, "-r", sandbox.absolutePath)
             listOf("/system", "/vendor", "/product", "/system_ext", "/odm", "/apex", "/dev", "/proc", "/sys").forEach {
                 mnt ->
@@ -936,14 +999,16 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 val env = environment()
                 env["PROOT_LOADER"] = prootLoader.absolutePath
                 env["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(appContext).absolutePath
-                env["PROOT_NO_SECCOMP"] = "1"
-                env["PROOT_ASSUME_NEW_SECCOMP"] = "1"
-                env["PROOT_F2FS_WORKAROUND"] = "1"
-                env["PROOT_L2S_DIR"] = l2sDir.absolutePath
+                if (seccompFast) {
+                    env.remove("PROOT_NO_SECCOMP")
+                } else {
+                    env["PROOT_NO_SECCOMP"] = "1"
+                }
             }
         }
 
         // Fallback C PRoot for non-arm64 emulators
+        val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = false)
         val proot = File(TerminalPaths.binDir(appContext), "proot")
         val linker = if (File("/system/bin/linker64").exists()) "/system/bin/linker64" else "/system/bin/linker"
         val args =
@@ -1038,9 +1103,13 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 add("TMP_DIR=${tmpDir.absolutePath}")
                 add("TMPDIR=${tmpDir.absolutePath}")
                 add("PROOT_TMP_DIR=${tmpDir.absolutePath}")
-                add("PROOT_NO_SECCOMP=1")
-                add("PROOT_ASSUME_NEW_SECCOMP=1")
-                add("PROOT_F2FS_WORKAROUND=1")
+                val seccompFast = prootRs != null && prootLoader != null && installer.isProotRsSeccompSupported()
+                add("PROOT_RS_SECCOMP=$seccompFast")
+                if (!seccompFast) {
+                    add("PROOT_NO_SECCOMP=1")
+                    add("PROOT_ASSUME_NEW_SECCOMP=1")
+                    add("PROOT_F2FS_WORKAROUND=1")
+                }
                 add(
                     "PROOT_L2S_DIR=${File(TerminalPaths.sandboxDir(appContext), ".l2s").apply { mkdirs() }.absolutePath}"
                 )
@@ -1058,6 +1127,9 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                     add("ANTIGRAVITY_CMD=$startupCommand")
                 }
                 add("ROOTFS_URL=${TerminalPaths.rootfsUrl()}")
+                add("ROOTFS_SHA256=${TerminalPaths.rootfsSha256()}")
+                add("ROOTFS_FALLBACK_URL=${TerminalPaths.rootfsFallbackUrl()}")
+                add("ROOTFS_FALLBACK_SHA256=${TerminalPaths.rootfsFallbackSha256()}")
                 add("PATH=$basePath:${binDir.absolutePath}")
                 add("ANDROID_DATA=${System.getenv("ANDROID_DATA").orEmpty()}")
                 add("ANDROID_ROOT=${System.getenv("ANDROID_ROOT").orEmpty()}")
@@ -1082,16 +1154,19 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
     }
 
-    private var lastInspectMs = 0L
+    @Volatile private var lastInspectMs = 0L
 
     private fun inspectSessionTranscript(session: TerminalSession) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastInspectMs < 400L) return
+        if (now - lastInspectMs < 600L) return
         lastInspectMs = now
-        val emu = session.emulator ?: return
-        val text =
-            runCatching { synchronized(emu) { emu.screen.getTranscriptTextWithoutJoinedLines() } }.getOrNull() ?: return
-        recordUrlsFromText(text.takeLast(4000))
+        scope.launch(Dispatchers.Default) {
+            val emu = session.emulator ?: return@launch
+            val text =
+                runCatching { synchronized(emu) { emu.screen.getTranscriptTextWithoutJoinedLines() } }.getOrNull()
+                    ?: return@launch
+            recordUrlsFromText(text.takeLast(4000))
+        }
     }
 
     private fun recordUrlsFromText(text: String) {

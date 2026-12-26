@@ -8,7 +8,6 @@ if [ -z "$PROOT_TMP_DIR" ]; then
     export PROOT_TMP_DIR="${TMPDIR:-$LOCAL/tmp}"
 fi
 mkdir -p "$PROOT_TMP_DIR" 2>/dev/null || true
-export UV_THREADPOOL_SIZE=1
 
 GUEST_CWD="/home"
 if [ -n "${WKDIR:-}" ]; then
@@ -17,6 +16,13 @@ fi
 
 if [ -n "${PROOT_RS_BIN:-}" ] && [ -x "${PROOT_RS_BIN}" ] && [ -n "${PROOT_LOADER:-}" ] && [ -f "${PROOT_LOADER}" ]; then
     # ---- Rust proot-rs mode (localdesktop/proot-rs CLI syntax: -r, --bind=, -w) ----
+    if [ "${PROOT_RS_SECCOMP:-true}" = "true" ]; then
+        unset PROOT_NO_SECCOMP
+        export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-4}"
+    else
+        export PROOT_NO_SECCOMP=1
+        export UV_THREADPOOL_SIZE=1
+    fi
     set -- "-r" "$LOCAL/sandbox"
     for system_mnt in /system /vendor /product /system_ext /odm /apex /dev /proc /sys; do
         if [ -e "$system_mnt" ]; then
@@ -63,6 +69,7 @@ if [ -n "${PROOT_RS_BIN:-}" ] && [ -x "${PROOT_RS_BIN}" ] && [ -n "${PROOT_LOADE
 fi
 
 # ---- Legacy C PRoot fallback (non-arm64 emulators) ----
+export UV_THREADPOOL_SIZE=1
 export PROOT_NO_SECCOMP=1
 export PROOT_ASSUME_NEW_SECCOMP=1
 export PROOT_F2FS_WORKAROUND=1

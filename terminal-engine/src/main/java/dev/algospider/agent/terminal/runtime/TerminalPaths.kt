@@ -20,11 +20,11 @@ enum class SandboxStatus {
 enum class LinuxToolchainPreset(val label: String, val subtitle: String, val command: String) {
     CORE_DEV(
         label = "Core Dev Tools",
-        subtitle = "git, curl, python3/pip/venv, gcc/g++, make, cmake, node/npm, jq, rg, sqlite3",
+        subtitle = "git, curl, python3/pip/venv, gcc/g++, make, ninja, cmake, node/npm, jq, rg, eatmydata",
         command =
             "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl wget ca-certificates " +
-                "python3 python3-pip python3-venv python3-dev nodejs npm jq ripgrep sqlite3 unzip zip xz-utils tar " +
-                "build-essential pkg-config cmake nano vim openssh-client command-not-found sudo",
+                "eatmydata pigz python3 python3-pip python3-venv python3-dev nodejs npm jq ripgrep sqlite3 unzip zip " +
+                "xz-utils tar build-essential pkg-config cmake ninja-build nano vim htop openssh-client sudo",
     ),
     PYTHON_LIBRARIES(
         label = "Python Libs",
@@ -49,7 +49,8 @@ enum class LinuxToolchainPreset(val label: String, val subtitle: String, val com
 
 object TerminalPaths {
     private const val PKG_BASE = "https://raw.githubusercontent.com/Xed-Editor/Karbon-PackagesX/main"
-    private const val ROOTFS_BASE = "https://github.com/Xed-Editor/Karbon-PackagesX/releases/download/ubuntu"
+    private const val OFFICIAL_ROOTFS_BASE = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release"
+    private const val FALLBACK_ROOTFS_BASE = "https://github.com/Xed-Editor/Karbon-PackagesX/releases/download/ubuntu"
 
     fun localDir(context: Context): File = File(context.filesDir, "local").apply { mkdirs() }
 
@@ -108,10 +109,39 @@ object TerminalPaths {
             else -> "$PKG_BASE/arm/libtalloc.so.2"
         }
 
-    fun rootfsUrl(): String =
+    fun rootfsUrlForAbi(abis: List<String>): String =
         when {
-            Build.SUPPORTED_ABIS.contains("x86_64") -> "$ROOTFS_BASE/ubuntu-base-24.04.3-base-amd64.tar.gz"
-            Build.SUPPORTED_ABIS.contains("arm64-v8a") -> "$ROOTFS_BASE/ubuntu-base-24.04.3-base-arm64.tar.gz"
-            else -> "$ROOTFS_BASE/ubuntu-base-24.04.3-base-armhf.tar.gz"
+            abis.contains("x86_64") -> "$OFFICIAL_ROOTFS_BASE/ubuntu-base-24.04.5-base-amd64.tar.gz"
+            abis.contains("arm64-v8a") -> "$OFFICIAL_ROOTFS_BASE/ubuntu-base-24.04.5-base-arm64.tar.gz"
+            else -> "$OFFICIAL_ROOTFS_BASE/ubuntu-base-24.04.5-base-armhf.tar.gz"
         }
+
+    fun rootfsSha256ForAbi(abis: List<String>): String =
+        when {
+            abis.contains("x86_64") -> "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86"
+            abis.contains("arm64-v8a") -> "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
+            else -> "4fcee4d278f1c5232e085a021a85e4c6cef3853557a88d98ff380b5e5d5841bb"
+        }
+
+    fun rootfsFallbackUrlForAbi(abis: List<String>): String =
+        when {
+            abis.contains("x86_64") -> "$FALLBACK_ROOTFS_BASE/ubuntu-base-24.04.3-base-amd64.tar.gz"
+            abis.contains("arm64-v8a") -> "$FALLBACK_ROOTFS_BASE/ubuntu-base-24.04.3-base-arm64.tar.gz"
+            else -> "$FALLBACK_ROOTFS_BASE/ubuntu-base-24.04.3-base-armhf.tar.gz"
+        }
+
+    fun rootfsFallbackSha256ForAbi(abis: List<String>): String =
+        when {
+            abis.contains("x86_64") -> "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9"
+            abis.contains("arm64-v8a") -> "7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048"
+            else -> "747909a2f81d816fc6252f076757fcf6bd75a55f848a1c049ee79c0e88c0b9a0"
+        }
+
+    fun rootfsUrl(): String = rootfsUrlForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
+
+    fun rootfsSha256(): String = rootfsSha256ForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
+
+    fun rootfsFallbackUrl(): String = rootfsFallbackUrlForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
+
+    fun rootfsFallbackSha256(): String = rootfsFallbackSha256ForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
 }

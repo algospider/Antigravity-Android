@@ -19,7 +19,7 @@ Original Kotlin, Android Compose, and Rust wrapper source code in this repositor
    - License: Apache-2.0
 
 5. **Ubuntu Base Rootfs & Packaging Helpers**
-   - Base rootfs downloads on-device at runtime from https://github.com/Xed-Editor/Karbon-PackagesX (not bundled inside APK or repository) and Ubuntu packages via Canonical Ubuntu Ports (`ports.ubuntu.com`).
+   - Base Ubuntu 24.04.5 LTS rootfs downloads on-device at runtime directly from Canonical Ubuntu (`cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/`, with https://github.com/Xed-Editor/Karbon-PackagesX as legacy fallback/mirror) and packages install via Canonical Ubuntu Ports (`ports.ubuntu.com`).
 
 6. **JetBrains Mono Font** (`app/src/main/assets/fonts/JetBrainsMono-*.ttf`)
    - Upstream: https://github.com/JetBrains/JetBrainsMono

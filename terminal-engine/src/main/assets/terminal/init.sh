@@ -1,18 +1,36 @@
 # shellcheck disable=SC2034
 force_color_prompt=yes
-shopt -s checkwinsize
+shopt -s checkwinsize histappend globstar autocd 2>/dev/null || shopt -s checkwinsize
 
-export PROOT_NO_SECCOMP=1
+if [ "${PROOT_RS_SECCOMP:-true}" = "true" ] && [ -n "${PROOT_RS_BIN:-}" ]; then
+    unset PROOT_NO_SECCOMP
+    export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-4}"
+else
+    export PROOT_NO_SECCOMP=1
+    export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-1}"
+fi
 export PROOT_ASSUME_NEW_SECCOMP=1
 export PROOT_F2FS_WORKAROUND=1
 export PROOT_L2S_DIR="${LOCAL:-/data/local/tmp}/sandbox/.l2s"
 mkdir -p "$PROOT_L2S_DIR" 2>/dev/null || true
-export UV_THREADPOOL_SIZE=1
+
+# Desktop-class multi-core CPU & interactive shell defaults
+_CPU_CORES=$(nproc 2>/dev/null || echo 4)
+export MAKEFLAGS="${MAKEFLAGS:--j$_CPU_CORES}"
+export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$_CPU_CORES}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$_CPU_CORES}"
+export GOMAXPROCS="${GOMAXPROCS:-$_CPU_CORES}"
+export NINJA_STATUS="${NINJA_STATUS:-[%f/%t] }"
+export HISTSIZE=10000
+export HISTFILESIZE=20000
+export HISTCONTROL=ignoreboth:erasedups
+unset _CPU_CORES
 
 # Full Linux, Python, Node, Go, Rust, and TLS defaults inside PRoot Ubuntu
 export DEBIAN_FRONTEND=noninteractive
 export APT_LISTCHANGES_FRONTEND=none
 export PIP_BREAK_SYSTEM_PACKAGES=1
+export PIP_PREFER_BINARY=1
 export PIP_ROOT_USER_ACTION=ignore
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PYTHONUNBUFFERED=1
@@ -91,7 +109,11 @@ if [ -d "$db" ]; then
         [ -e "$db/${b%.*}" ] || rm -f "$f" 2>/dev/null
     done
 fi
-exec "/usr/bin/${0##*/}" "$@"
+bin="/usr/bin/${0##*/}"
+if [ -x /usr/bin/eatmydata ] && [ "${ANTIGRAVITY_NO_EATMYDATA:-0}" != "1" ]; then
+    exec /usr/bin/eatmydata "$bin" "$@"
+fi
+exec "$bin" "$@"
 WRAP
     for d in /usr/local/bin /usr/local/sbin; do
         [ -n "$d" ] || continue
@@ -152,6 +174,25 @@ if [[ $- == *i* ]]; then
         echo 'APT::Install-Recommends "false";' > /etc/apt/apt.conf.d/99norecommends
         echo 'APT::Install-Suggests "false";' >> /etc/apt/apt.conf.d/99norecommends
         echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99proot-sandbox 2>/dev/null || true
+        cat > /etc/apt/apt.conf.d/99fast-android 2>/dev/null <<'FASTAPT'
+Acquire::Queue-Mode "host";
+Acquire::Retries "3";
+Acquire::Languages "none";
+Acquire::http::Pipeline-Depth "5";
+DPkg::Options { "--force-unsafe-io"; "--force-confold"; };
+FASTAPT
+        mkdir -p /etc/dpkg/dpkg.cfg.d 2>/dev/null || true
+        cat > /etc/dpkg/dpkg.cfg.d/01-fast-android 2>/dev/null <<'FASTDPKG'
+force-unsafe-io
+path-exclude=/usr/share/doc/*
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/groff/*
+path-exclude=/usr/share/info/*
+path-exclude=/usr/share/lintian/*
+path-exclude=/usr/share/linda/*
+path-exclude=/usr/share/locale/*
+path-include=/usr/share/locale/en*
+FASTDPKG
         l2s_fixup
         # Mark lightweight shell ready immediately; dev packages install fast via "Dev Tools" or `apt install`
         touch "$marker_file" 2>/dev/null || true

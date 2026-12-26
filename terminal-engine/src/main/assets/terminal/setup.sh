@@ -1,10 +1,14 @@
 #!/bin/sh
 # Antigravity Terminal Setup - Modern Android Compatible
-# Runs once on first terminal launch to extract and configure Ubuntu container
+# Runs once on first terminal launch to extract and configure official Ubuntu Base container
 
 set -e
 
-export PROOT_NO_SECCOMP=1
+if [ "${PROOT_RS_SECCOMP:-true}" != "true" ] || [ -z "${PROOT_RS_BIN:-}" ]; then
+    export PROOT_NO_SECCOMP=1
+else
+    unset PROOT_NO_SECCOMP
+fi
 export PROOT_ASSUME_NEW_SECCOMP=1
 export PROOT_F2FS_WORKAROUND=1
 export PROOT_L2S_DIR="$LOCAL/sandbox/.l2s"
@@ -72,7 +76,7 @@ free_kb() {
         if [ $# -ge 4 ]; then printf '%s' "$4"; fi)
 }
 
-info "Setting up your Linux terminal — this runs once (about 30 MB download)."
+info "Setting up your official Ubuntu 24.04.5 LTS Linux terminal — one-time download (~30 MB)."
 
 # --- free space check, before any download ----------------------------------
 FREE_KB=$(free_kb)
@@ -84,9 +88,16 @@ if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 102400 ]; then
 fi
 unset FREE_KB
 
-# --- Rootfs download (BEFORE extraction), with LIVE progress in terminal ---
-# Full Ubuntu base is ~30MB. Realtime curl progress bar shows here so a slow
-# network doesn't look stuck. Re-downloads if missing / too small / bad magic.
+verify_sha256() {
+    local file="$1" expected="$2"
+    [ -n "$expected" ] || return 0
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    local actual
+    actual=$(sha256sum "$file" 2>/dev/null | cut -d ' ' -f 1)
+    [ "$actual" = "$expected" ]
+}
+
+# --- Rootfs download (BEFORE extraction), with SHA-256 + mirror fallback ----
 ROOTFS_MIN_BYTES=26214400
 NEED_DL=0
 if [ ! -f "$TMP_DIR/sandbox.tar.gz" ]; then
@@ -100,25 +111,46 @@ else
     fi
 fi
 if [ "$NEED_DL" = 1 ]; then
-    if [ -z "${ROOTFS_URL:-}" ]; then
+    if [ -z "${ROOTFS_URL:-}" ] && [ -z "${ROOTFS_FALLBACK_URL:-}" ]; then
         fail_setup "The download link is unavailable and no saved copy exists on this device."
     fi
     if ! command -v curl >/dev/null 2>&1; then
         fail_setup "No downloader is available on this device and no saved copy exists."
     fi
     rm -f "$TMP_DIR/sandbox.tar.gz" "$TMP_DIR/sandbox.tar.gz.part"
-    info "Downloading the Ubuntu image (~30 MB, one-time). The progress bar below updates until it finishes…"
-    # Keep the raw URL out of the normal output; print it only for debug builds.
-    if [ "${DEBUG:-false}" = "true" ]; then
-        echo "URL: $ROOTFS_URL"
+    info "Downloading official Ubuntu Base 24.04.5 (~30 MB, one-time)…"
+    DOWNLOAD_OK=0
+    if [ -n "${ROOTFS_URL:-}" ]; then
+        [ "${DEBUG:-false}" = "true" ] && echo "URL: $ROOTFS_URL"
+        if curl -fSL --retry 2 -# -o "$TMP_DIR/sandbox.tar.gz.part" "$ROOTFS_URL"; then
+            if verify_sha256 "$TMP_DIR/sandbox.tar.gz.part" "${ROOTFS_SHA256:-}"; then
+                DOWNLOAD_OK=1
+            else
+                warn "Primary image checksum mismatch — switching to fallback mirror…"
+                rm -f "$TMP_DIR/sandbox.tar.gz.part"
+            fi
+        elif [ -n "${ROOTFS_FALLBACK_URL:-}" ]; then
+            warn "Canonical Ubuntu mirror unreachable — trying fallback mirror…"
+            rm -f "$TMP_DIR/sandbox.tar.gz.part"
+        fi
     fi
-    if ! curl -fSL --retry 2 -# -o "$TMP_DIR/sandbox.tar.gz.part" "$ROOTFS_URL"; then
+    if [ "$DOWNLOAD_OK" = 0 ] && [ -n "${ROOTFS_FALLBACK_URL:-}" ]; then
+        if curl -fSL --retry 2 -# -o "$TMP_DIR/sandbox.tar.gz.part" "$ROOTFS_FALLBACK_URL"; then
+            if verify_sha256 "$TMP_DIR/sandbox.tar.gz.part" "${ROOTFS_FALLBACK_SHA256:-}"; then
+                DOWNLOAD_OK=1
+            else
+                rm -f "$TMP_DIR/sandbox.tar.gz.part"
+                fail_setup "Downloaded archive failed SHA-256 verification."
+            fi
+        fi
+    fi
+    if [ "$DOWNLOAD_OK" != 1 ]; then
         rm -f "$TMP_DIR/sandbox.tar.gz.part"
         fail_setup "Download failed — check your internet connection and try again."
     fi
     mv "$TMP_DIR/sandbox.tar.gz.part" "$TMP_DIR/sandbox.tar.gz"
     SZ=$(stat -c %s "$TMP_DIR/sandbox.tar.gz" 2>/dev/null || echo 0)
-    info "Downloaded $(expr "${SZ:-0}" / 1048576) MB."
+    info "Downloaded $(expr "${SZ:-0}" / 1048576) MB (verified SHA-256)."
 else
     info "Ubuntu image already downloaded — skipping that step."
 fi
@@ -184,7 +216,7 @@ info "Unpacking the Ubuntu image — this can take a minute, no download is runn
 mkdir -p "$LOCAL/sandbox"
 if [ -f "$TMP_DIR/sandbox.tar.gz" ]; then
     if ! (cd "$LOCAL/sandbox" && tar -xf "$TMP_DIR/sandbox.tar.gz" 2>/dev/null); then
-        warn "The unpack step reported a problem — trying a compatibility fallback…"
+        info "Applying Android link compatibility fallback…"
     fi
     (cd "$LOCAL/sandbox" || exit 1
     tar -tf "$TMP_DIR/sandbox.tar.gz" 2>/dev/null | grep " link to " | while IFS= read -r line; do

@@ -10,9 +10,24 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-data class ProotProbeResult(val supported: Boolean, val backend: String, val detail: String)
+data class ProotProbeResult(
+    val supported: Boolean,
+    val backend: String,
+    val detail: String,
+    val seccompEnabled: Boolean = false,
+)
 
 class RootfsInstaller(private val context: Context, private val httpClient: OkHttpClient) {
+
+    @Volatile private var cachedSeccompSupported: Boolean? = null
+
+    fun isProotRsSeccompSupported(): Boolean {
+        cachedSeccompSupported?.let {
+            return it
+        }
+        val result = probeProotSupport()
+        return result.seccompEnabled
+    }
 
     fun stageAssets(): File {
         val local = TerminalPaths.localDir(context)
@@ -83,7 +98,7 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                 }
             }
             if (probeBin.exists()) {
-                val res =
+                val runProbe = { disableSeccomp: Boolean ->
                     runCatching {
                             val pb =
                                 ProcessBuilder(
@@ -99,6 +114,11 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                                         redirectErrorStream(true)
                                         environment()["PROOT_LOADER"] = loader.absolutePath
                                         environment()["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(context).absolutePath
+                                        if (disableSeccomp) {
+                                            environment()["PROOT_NO_SECCOMP"] = "1"
+                                        } else {
+                                            environment().remove("PROOT_NO_SECCOMP")
+                                        }
                                     }
                             val p = pb.start()
                             val ok = p.waitFor(8, TimeUnit.SECONDS)
@@ -107,12 +127,32 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                             val code = if (ok) p.exitValue() else -1
                             ProotProbeResult(
                                 supported = code == 0 || out.contains("Usage: ld.so"),
-                                backend = "proot-rs (${prootRs.name})",
+                                backend =
+                                    if (disableSeccomp) "proot-rs (${prootRs.name})"
+                                    else "proot-rs seccomp (${prootRs.name})",
                                 detail = "exit=$code ${out.lineSequence().firstOrNull().orEmpty()}",
+                                seccompEnabled = !disableSeccomp,
                             )
                         }
-                        .getOrElse { err -> ProotProbeResult(false, "proot-rs", err.message ?: "probe failed") }
-                if (res.supported) return res
+                        .getOrElse { err ->
+                            ProotProbeResult(
+                                supported = false,
+                                backend = "proot-rs",
+                                detail = err.message ?: "probe failed",
+                                seccompEnabled = false,
+                            )
+                        }
+                }
+                val seccompRes = runProbe(false)
+                if (seccompRes.supported) {
+                    cachedSeccompSupported = true
+                    return seccompRes
+                }
+                val legacyModeRes = runProbe(true)
+                if (legacyModeRes.supported) {
+                    cachedSeccompSupported = false
+                    return legacyModeRes
+                }
             }
         }
         val legacyProot = File(TerminalPaths.binDir(context), "proot")
