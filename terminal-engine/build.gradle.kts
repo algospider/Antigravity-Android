@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.antigravity.mobile.terminal"
+    namespace = "dev.algospider.agent.terminal"
     compileSdk = 36
     ndkVersion = "28.0.13004108"
 

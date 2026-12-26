@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.antigravity.mobile.workspace"
+    namespace = "dev.algospider.agent.workspace"
     compileSdk = 36
 
     defaultConfig {

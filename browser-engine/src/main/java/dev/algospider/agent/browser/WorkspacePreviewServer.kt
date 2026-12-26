@@ -1,0 +1,79 @@
+package dev.algospider.agent.browser
+
+import android.webkit.MimeTypeMap
+import fi.iki.elonen.NanoHTTPD
+import java.io.File
+import java.io.FileInputStream
+import java.net.URLDecoder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+class WorkspacePreviewServer(private val workspaceRootProvider: () -> File) {
+    private var httpd: InternalServer? = null
+    private val _serverUrl = MutableStateFlow<String?>(null)
+    val serverUrl: StateFlow<String?> = _serverUrl.asStateFlow()
+
+    @Synchronized
+    fun ensureStarted(): String {
+        val current = _serverUrl.value
+        if (current != null && httpd?.isAlive == true) return current
+        stop()
+        val server = InternalServer()
+        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+        httpd = server
+        val url = "http://127.0.0.1:${server.listeningPort}/"
+        _serverUrl.value = url
+        return url
+    }
+
+    @Synchronized
+    fun stop() {
+        runCatching { httpd?.stop() }
+        httpd = null
+        _serverUrl.value = null
+    }
+
+    private inner class InternalServer : NanoHTTPD("127.0.0.1", 0) {
+        override fun serve(session: IHTTPSession): Response {
+            val root = workspaceRootProvider().canonicalFile
+            val rawUri = session.uri.orEmpty().substringBefore('?')
+            val decoded = runCatching { URLDecoder.decode(rawUri, "UTF-8") }.getOrDefault(rawUri)
+            val relative = decoded.trimStart('/').ifEmpty { "index.html" }
+
+            var target = File(root, relative).canonicalFile
+            if (!target.path.startsWith(root.path)) {
+                return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Forbidden")
+            }
+            if (target.isDirectory) {
+                val index = File(target, "index.html")
+                if (index.isFile) target = index
+            }
+            if (!target.exists() || !target.isFile) {
+                return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "404 Not Found: $relative")
+            }
+            return newChunkedResponse(
+                Response.Status.OK,
+                guessMime(target.extension.lowercase()),
+                FileInputStream(target),
+            )
+        }
+
+        private fun guessMime(ext: String): String =
+            when (ext) {
+                "html",
+                "htm" -> "text/html; charset=utf-8"
+                "css" -> "text/css; charset=utf-8"
+                "js",
+                "mjs" -> "application/javascript; charset=utf-8"
+                "json" -> "application/json; charset=utf-8"
+                "svg" -> "image/svg+xml"
+                "png" -> "image/png"
+                "jpg",
+                "jpeg" -> "image/jpeg"
+                "txt",
+                "md" -> "text/plain; charset=utf-8"
+                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            }
+    }
+}

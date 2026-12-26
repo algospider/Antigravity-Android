@@ -1,4 +1,4 @@
--keep class dev.antigravity.mobile.** { *; }
+-keep class dev.algospider.agent.** { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keepclassmembers class * {
     @kotlinx.serialization.Serializable *;

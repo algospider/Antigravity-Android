@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.antigravity.mobile"
+    namespace = "dev.algospider.agent"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "dev.antigravity.mobile"
+        applicationId = "dev.algospider.agent"
         minSdk = 26
         // Modern Android target SDK: PRoot Rust tracer & loader live in nativeLibraryDir (W^X safe).
         targetSdk = 36

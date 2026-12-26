@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.antigravity.mobile.browser"
+    namespace = "dev.algospider.agent.browser"
     compileSdk = 36
 
     defaultConfig {

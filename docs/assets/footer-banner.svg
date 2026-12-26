@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="72" viewBox="0 0 1200 72" fill="none">
+  <defs>
+    <linearGradient id="fgrad" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="1198" height="70" rx="14" fill="#090D16" stroke="#1E293B" stroke-width="1.2"/>
+  <rect x="28" y="1" width="1144" height="2" rx="1" fill="url(#fgrad)"/>
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
+    <text x="600" y="34" fill="#E2E8F0" font-size="14" font-weight="600">Apache-2.0 Open Source · Built with Kotlin, Jetpack Compose &amp; Rust</text>
+    <text x="600" y="54" fill="#64748B" font-size="12">Independent community project · Not affiliated with Google LLC, Anthropic PBC, OpenAI, DeepSeek, or Canonical Ltd.</text>
+  </g>
+</svg>

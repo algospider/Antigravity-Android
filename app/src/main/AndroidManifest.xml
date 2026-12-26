@@ -27,7 +27,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
-        android:name="dev.antigravity.mobile.AntigravityApplication"
+        android:name="dev.algospider.agent.AntigravityApplication"
         android:allowBackup="true"
         android:appCategory="productivity"
         android:enableOnBackInvokedCallback="true"
@@ -44,7 +44,7 @@
         tools:targetApi="tiramisu">
 
         <service
-            android:name="dev.antigravity.mobile.terminal.runtime.TerminalSessionService"
+            android:name="dev.algospider.agent.terminal.runtime.TerminalSessionService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
@@ -53,7 +53,7 @@
         </service>
 
         <activity
-            android:name="dev.antigravity.mobile.AntigravityActivity"
+            android:name="dev.algospider.agent.AntigravityActivity"
             android:alwaysRetainTaskState="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
             android:exported="true"

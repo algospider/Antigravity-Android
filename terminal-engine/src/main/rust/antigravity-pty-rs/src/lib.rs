@@ -177,7 +177,7 @@ fn create_subprocess_inner(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_createSubprocess(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_createSubprocess(
     mut env: JNIEnv,
     _clazz: JClass,
     cmd: JString,
@@ -228,7 +228,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_createSubpro
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyWindowSize(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_setPtyWindowSize(
     _env: JNIEnv,
     _clazz: JClass,
     fd: jint,
@@ -252,7 +252,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyWindow
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyUTF8Mode(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_setPtyUTF8Mode(
     _env: JNIEnv,
     _clazz: JClass,
     fd: jint,
@@ -270,7 +270,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyUTF8Mo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_waitFor(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_waitFor(
     _env: JNIEnv,
     _clazz: JClass,
     pid: jint,
@@ -296,7 +296,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_waitFor(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_sendSignal(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_sendSignal(
     _env: JNIEnv,
     _clazz: JClass,
     pid: jint,
@@ -314,7 +314,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_sendSignal(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_isProcessAlive(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_isProcessAlive(
     _env: JNIEnv,
     _clazz: JClass,
     pid: jint,
@@ -331,7 +331,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_isProcessAli
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_getPtsName(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_getPtsName(
     env: JNIEnv,
     _clazz: JClass,
     fd: jint,
@@ -350,7 +350,7 @@ pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_getPtsName(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_antigravity_mobile_terminal_pty_JNI_close(
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_close(
     _env: JNIEnv,
     _clazz: JClass,
     fd: jint,

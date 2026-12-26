@@ -121,7 +121,7 @@ static int create_subprocess(JNIEnv* env,
     }
 }
 
-JNIEXPORT jint JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_createSubprocess(
+JNIEXPORT jint JNICALL Java_dev_algospider_agent_terminal_pty_JNI_createSubprocess(
         JNIEnv* env,
         jclass TERMUX_UNUSED(clazz),
         jstring cmd,
@@ -189,13 +189,13 @@ JNIEXPORT jint JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_createSubpro
     return ptm;
 }
 
-JNIEXPORT void JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyWindowSize(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd, jint rows, jint cols, jint cell_width, jint cell_height)
+JNIEXPORT void JNICALL Java_dev_algospider_agent_terminal_pty_JNI_setPtyWindowSize(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd, jint rows, jint cols, jint cell_width, jint cell_height)
 {
     struct winsize sz = { .ws_row = (unsigned short) rows, .ws_col = (unsigned short) cols, .ws_xpixel = (unsigned short) (cols * cell_width), .ws_ypixel = (unsigned short) (rows * cell_height) };
     ioctl(fd, TIOCSWINSZ, &sz);
 }
 
-JNIEXPORT void JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyUTF8Mode(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd)
+JNIEXPORT void JNICALL Java_dev_algospider_agent_terminal_pty_JNI_setPtyUTF8Mode(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fd)
 {
     struct termios tios;
     tcgetattr(fd, &tios);
@@ -205,7 +205,7 @@ JNIEXPORT void JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_setPtyUTF8Mo
     }
 }
 
-JNIEXPORT jint JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_waitFor(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
+JNIEXPORT jint JNICALL Java_dev_algospider_agent_terminal_pty_JNI_waitFor(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
 {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -220,20 +220,20 @@ JNIEXPORT jint JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_waitFor(JNIE
     }
 }
 
-JNIEXPORT jint JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_sendSignal(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid, jint sig)
+JNIEXPORT jint JNICALL Java_dev_algospider_agent_terminal_pty_JNI_sendSignal(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid, jint sig)
 {
     if (pid <= 0) return -1;
     if (kill(-pid, sig) == 0) return 0;
     return kill(pid, sig);
 }
 
-JNIEXPORT jboolean JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_isProcessAlive(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
+JNIEXPORT jboolean JNICALL Java_dev_algospider_agent_terminal_pty_JNI_isProcessAlive(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint pid)
 {
     if (pid <= 0) return JNI_FALSE;
     return (kill(pid, 0) == 0 || errno == EPERM) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jstring JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_getPtsName(JNIEnv* env, jclass TERMUX_UNUSED(clazz), jint fd)
+JNIEXPORT jstring JNICALL Java_dev_algospider_agent_terminal_pty_JNI_getPtsName(JNIEnv* env, jclass TERMUX_UNUSED(clazz), jint fd)
 {
 #ifdef LACKS_PTSNAME_R
     char* name = ptsname(fd);
@@ -247,7 +247,7 @@ JNIEXPORT jstring JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_getPtsNam
 #endif
 }
 
-JNIEXPORT void JNICALL Java_dev_antigravity_mobile_terminal_pty_JNI_close(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fileDescriptor)
+JNIEXPORT void JNICALL Java_dev_algospider_agent_terminal_pty_JNI_close(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fileDescriptor)
 {
     if (fileDescriptor >= 0) close(fileDescriptor);
 }

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" fill="none">
+  <defs>
+    <linearGradient id="archBg" x1="0" y1="0" x2="1200" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#818CF8"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="390" rx="18" fill="url(#archBg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Connectors -->
+  <path d="M600 94 L600 122" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <path d="M600 228 L600 250 L132 250 L132 270" stroke="#818CF8" stroke-width="1.7" fill="none" marker-end="url(#arrowIndigo)"/>
+  <path d="M600 228 L600 250 L366 250 L366 270" stroke="#818CF8" stroke-width="1.7" fill="none" marker-end="url(#arrowIndigo)"/>
+  <path d="M600 228 L600 270" stroke="#818CF8" stroke-width="1.7" fill="none" marker-end="url(#arrowIndigo)"/>
+  <path d="M600 228 L600 250 L834 250 L834 270" stroke="#818CF8" stroke-width="1.7" fill="none" marker-end="url(#arrowIndigo)"/>
+  <path d="M600 228 L600 250 L1068 250 L1068 270" stroke="#818CF8" stroke-width="1.7" fill="none" marker-end="url(#arrowIndigo)"/>
+
+  <!-- Layer 1: Compose UI -->
+  <rect x="130" y="24" width="940" height="70" rx="14" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.5"/>
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
+    <text x="600" y="52" fill="#F8FAFC" font-size="16" font-weight="700">:app — Jetpack Compose Studio UI</text>
+    <text x="600" y="75" fill="#94A3B8" font-size="13">Mission Timeline · Code &amp; Git Workbench · Terminal · Live Browser · Artifacts · Settings</text>
+  </g>
+
+  <!-- Layer 2: Agent Kernel -->
+  <rect x="130" y="126" width="940" height="102" rx="14" fill="#131C31" stroke="#818CF8" stroke-opacity="0.75" stroke-width="1.5"/>
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
+    <text x="600" y="156" fill="#F8FAFC" font-size="17" font-weight="700">:agent-kernel — Autonomous Execution Engine</text>
+    <text x="600" y="179" fill="#CBD5E1" font-size="12.5">GeminiClient Turn Loop · Parallel Scheduler · PolicyEngine · Verification Gate · Context Compression</text>
+  </g>
+  <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5" text-anchor="middle">
+    <rect x="172" y="192" width="160" height="24" rx="7" fill="#0F172A" stroke="#334155"/>
+    <text x="252" y="208" fill="#7DD3FC">update_focus</text>
+    <rect x="348" y="192" width="150" height="24" rx="7" fill="#0F172A" stroke="#334155"/>
+    <text x="423" y="208" fill="#A5B4FC">write_todos</text>
+    <rect x="514" y="192" width="236" height="24" rx="7" fill="#0F172A" stroke="#334155"/>
+    <text x="632" y="208" fill="#6EE7B7">dispatch_parallel_agents</text>
+    <rect x="766" y="192" width="262" height="24" rx="7" fill="#0F172A" stroke="#334155"/>
+    <text x="897" y="208" fill="#FCD34D">apply_patch · verification_gate</text>
+  </g>
+
+  <!-- Layer 3: 5 Engine Modules -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" text-anchor="middle">
+    <!-- 1 -->
+    <rect x="30" y="274" width="204" height="88" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="132" y="302" fill="#7DD3FC" font-size="14" font-weight="700">:llm-providers</text>
+    <text x="132" y="324" fill="#94A3B8" font-size="12">Gemini · Claude · OpenAI</text>
+    <text x="132" y="342" fill="#94A3B8" font-size="12">DeepSeek · NIM · Ollama</text>
+    <!-- 2 -->
+    <rect x="256" y="274" width="220" height="88" rx="12" fill="#0F172A" stroke="#34D399" stroke-opacity="0.45"/>
+    <text x="366" y="302" fill="#6EE7B7" font-size="14" font-weight="700">:terminal-engine</text>
+    <text x="366" y="324" fill="#94A3B8" font-size="12">rustix PTY · proot-rs</text>
+    <text x="366" y="342" fill="#94A3B8" font-size="12">Ubuntu 24.04 · Python 3.12</text>
+    <!-- 3 -->
+    <rect x="498" y="274" width="204" height="88" rx="12" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.45"/>
+    <text x="600" y="302" fill="#C4B5FD" font-size="14" font-weight="700">:workspace-git</text>
+    <text x="600" y="324" fill="#94A3B8" font-size="12">SAF &amp; Local FileStore</text>
+    <text x="600" y="342" fill="#94A3B8" font-size="12">JGit Status / Diff / Commit</text>
+    <!-- 4 -->
+    <rect x="724" y="274" width="220" height="88" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <text x="834" y="302" fill="#FCD34D" font-size="14" font-weight="700">:browser-engine</text>
+    <text x="834" y="324" fill="#94A3B8" font-size="12">NanoHTTPD Preview</text>
+    <text x="834" y="342" fill="#94A3B8" font-size="12">WebView DOM &amp; Console</text>
+    <!-- 5 -->
+    <rect x="966" y="274" width="204" height="88" rx="12" fill="#0F172A" stroke="#EC4899" stroke-opacity="0.45"/>
+    <text x="1068" y="302" fill="#F9A8D4" font-size="14" font-weight="700">:mcp-client</text>
+    <text x="1068" y="324" fill="#94A3B8" font-size="12">MCP Kotlin SDK</text>
+    <text x="1068" y="342" fill="#94A3B8" font-size="12">Streamable HTTP · SSE</text>
+  </g>
+</svg>
