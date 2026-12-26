@@ -472,6 +472,91 @@ class GitCommitTool : DeclarativeTool {
     }
 }
 
+class GitBranchCheckoutTool : DeclarativeTool {
+    override val name = "git_branch_checkout"
+    override val displayName = "Git Branch / Checkout"
+    override val kind = ToolKind.EXECUTE
+    override val description = "Lists git branches, creates a branch, or switches/checks out a branch."
+
+    override fun schema(): InputSchema =
+        schemaObj(required = listOf("action")) {
+            strProp("action", "One of 'list', 'checkout', or 'create'.")
+            strProp("branch_name", "Target branch name for 'checkout' or 'create'.")
+            boolProp("create_if_missing", "When action is 'checkout', create the branch if missing (default false).")
+        }
+
+    override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
+        val action = (args.str("action") ?: "list").trim().lowercase()
+        val branchName = args.str("branch_name")?.trim()
+        val createIfMissing = args.boolVal("create_if_missing") ?: false
+        val effectiveKind = if (action == "list") ToolKind.READ else ToolKind.EXECUTE
+        return object : ToolInvocation {
+            override val toolName = name
+            override val displayName = this@GitBranchCheckoutTool.displayName
+            override val kind = effectiveKind
+            override val argsJson = args.toString()
+            override val isParallelizable = action == "list"
+            override val waitForPrevious = action != "list"
+
+            override fun getDisplayTitle() =
+                if (action == "list") "List git branches" else "Git $action ${branchName.orEmpty()}".trim()
+
+            override fun getPolicyRequest(tainted: Boolean) =
+                PolicyEvaluationRequest(
+                    name,
+                    effectiveKind,
+                    command = "git $action ${branchName.orEmpty()}".trim(),
+                    untrustedContextTainted = tainted,
+                )
+
+            override fun buildConfirmationDetails(correlationId: String) =
+                if (action == "list") null
+                else
+                    ConfirmationUiDetails.Execute(
+                        correlationId = correlationId,
+                        toolName = name,
+                        title = "Git $action Branch",
+                        subtitle = branchName.orEmpty(),
+                        command = "git $action ${branchName.orEmpty()}".trim(),
+                        rootCommands = listOf("git"),
+                        riskTier = ShellCommandAnalyzer.RiskTier.MEDIUM,
+                    )
+
+            override suspend fun execute(
+                modifiedPayload: String?,
+                targetApprovalMode: ApprovalMode?,
+                onLiveOutput: suspend (String) -> Unit,
+            ): ToolExecutionResult {
+                val ws = context.workspaceRootProvider().absolutePath
+                val out =
+                    when (action) {
+                        "list" -> context.gitEngine.branch(ws, "list", null)
+                        "create" -> {
+                            val nameArg = modifiedPayload?.takeIf { it.isNotBlank() } ?: branchName
+                            if (nameArg.isNullOrBlank()) {
+                                return ToolExecutionResult("branch_name is required for 'create'.", isError = true)
+                            }
+                            context.gitEngine.checkout(ws, nameArg, createIfMissing = true)
+                        }
+                        "checkout" -> {
+                            val nameArg = modifiedPayload?.takeIf { it.isNotBlank() } ?: branchName
+                            if (nameArg.isNullOrBlank()) {
+                                return ToolExecutionResult("branch_name is required for 'checkout'.", isError = true)
+                            }
+                            context.gitEngine.checkout(ws, nameArg, createIfMissing = createIfMissing)
+                        }
+                        else ->
+                            return ToolExecutionResult(
+                                "Unknown action '$action'. Use 'list', 'checkout', or 'create'.",
+                                isError = true,
+                            )
+                    }
+                return ToolExecutionResult(out, isError = out.startsWith("error:", ignoreCase = true))
+            }
+        }
+    }
+}
+
 class WebFetchTool(
     private val httpClient: OkHttpClient =
         OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build()

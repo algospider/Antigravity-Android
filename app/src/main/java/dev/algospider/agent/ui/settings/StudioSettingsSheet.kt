@@ -269,6 +269,8 @@ private fun ProvidersAndModelsTab(
     modelFetchStatus: String?,
 ) {
     val colors = LocalAntigravityColors.current
+    val catalogProviders by coordinator.catalogProviders.collectAsState()
+    var catalogFilter by remember { mutableStateOf("") }
     var selectedPreset by remember { mutableStateOf(ProviderPreset.GEMINI) }
     var apiKey by
         remember(selectedPreset) {
@@ -306,7 +308,29 @@ private fun ProvidersAndModelsTab(
             mutableStateOf(currentModel)
         }
 
-    Text("Quick Provider Setup", style = MaterialTheme.typography.titleSmall, color = colors.foreground)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Quick Provider Setup", style = MaterialTheme.typography.titleSmall, color = colors.foreground)
+        OutlinedButton(
+            onClick = { coordinator.syncOpenCodeCatalog() },
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, colors.border),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(13.dp))
+            Spacer(modifier = Modifier.width(5.dp))
+            Text("Sync models.dev", fontSize = 11.sp)
+        }
+    }
+    Text(
+        text =
+            "Supports OpenCode's models.dev ecosystem: NVIDIA NIM, Google AI Studio / Vertex, Anthropic, OpenRouter, xAI, Mistral, Together, Fireworks, Cerebras, DeepSeek, Groq & local.",
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.mutedForeground,
+    )
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -375,6 +399,45 @@ private fun ProvidersAndModelsTab(
                         unfocusedTextColor = colors.foreground,
                     ),
             )
+            val sampleChips =
+                remember(selectedPreset, catalogProviders) {
+                    val catModels =
+                        selectedPreset.catalogId
+                            .takeIf { it.isNotBlank() }
+                            ?.let { cid ->
+                                catalogProviders
+                                    .firstOrNull { it.id.equals(cid, ignoreCase = true) }
+                                    ?.models
+                                    ?.take(8)
+                                    ?.map { it.id }
+                            }
+                            .orEmpty()
+                    (selectedPreset.sampleModels + catModels).distinct()
+                }
+            if (sampleChips.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    sampleChips.forEach { sampleId ->
+                        val isPicked = customModel.trim() == sampleId
+                        Surface(
+                            modifier = Modifier.clickable { customModel = sampleId },
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isPicked) colors.accentMuted else colors.secondary,
+                            border = BorderStroke(1.dp, if (isPicked) colors.accent else colors.border),
+                        ) {
+                            Text(
+                                text = sampleId,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isPicked) colors.accent else colors.secondaryForeground,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -396,6 +459,72 @@ private fun ProvidersAndModelsTab(
                     Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Fetch Live", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+    if (catalogProviders.isNotEmpty()) {
+        val visibleCatalog =
+            remember(catalogProviders, catalogFilter) {
+                if (catalogFilter.isBlank()) catalogProviders.take(18)
+                else
+                    catalogProviders
+                        .filter {
+                            it.name.contains(catalogFilter, ignoreCase = true) ||
+                                it.id.contains(catalogFilter, ignoreCase = true)
+                        }
+                        .take(18)
+            }
+        Surface(shape = RoundedCornerShape(10.dp), color = colors.card, border = BorderStroke(1.dp, colors.border)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "OpenCode models.dev Directory (${catalogProviders.size} providers)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.foreground,
+                )
+                OutlinedTextField(
+                    value = catalogFilter,
+                    onValueChange = { catalogFilter = it },
+                    placeholder = { Text("Search provider (nvidia, nebius, deepinfra…)", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accent,
+                            unfocusedBorderColor = colors.border,
+                            focusedTextColor = colors.foreground,
+                            unfocusedTextColor = colors.foreground,
+                        ),
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    visibleCatalog.forEach { catProv ->
+                        Surface(
+                            modifier =
+                                Modifier.clickable {
+                                    val keyForCatalog =
+                                        if (catProv.id.equals(selectedPreset.catalogId, ignoreCase = true)) apiKey
+                                        else ""
+                                    coordinator.applyCatalogProvider(catProv, keyForCatalog)
+                                    ProviderPreset.entries
+                                        .firstOrNull { it.catalogId.equals(catProv.id, ignoreCase = true) }
+                                        ?.let { selectedPreset = it }
+                                },
+                            shape = RoundedCornerShape(6.dp),
+                            color = colors.secondary,
+                            border = BorderStroke(1.dp, colors.border),
+                        ) {
+                            Text(
+                                text = "${catProv.name} (${catProv.models.size})",
+                                fontSize = 11.sp,
+                                color = colors.foreground,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
                 }
             }
         }

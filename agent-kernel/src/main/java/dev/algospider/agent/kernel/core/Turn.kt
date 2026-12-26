@@ -63,9 +63,11 @@ class Turn(private val promptId: String) {
     var finishReason: String? = null
         private set
 
+    private var emittedVisibleLen = 0
+    private var emittedInlineThinkLen = 0
+
     fun consumeChunk(chunk: MessageChunk): List<GeminiEvent> {
         val prevAssistant = assembled.drop(1).lastOrNull { it.role == MessageRole.ASSISTANT }
-        val prevTextLen = prevAssistant?.parts?.filterIsInstance<UIMessagePart.Text>()?.sumOf { it.text.length } ?: 0
         val prevReasoningLen =
             prevAssistant?.parts?.filterIsInstance<UIMessagePart.Reasoning>()?.sumOf { it.reasoning.length } ?: 0
 
@@ -78,19 +80,27 @@ class Turn(private val promptId: String) {
         val updatedAssistant = assembled.drop(1).lastOrNull { it.role == MessageRole.ASSISTANT } ?: return emptyList()
 
         val events = mutableListOf<GeminiEvent>()
-        val fullText = updatedAssistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-        if (fullText.length > prevTextLen) {
-            val delta = fullText.substring(prevTextLen)
-            responseText.append(delta)
-            events.add(GeminiEvent.Content(delta))
-        }
+        val fullRawText = updatedAssistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        val (visibleText, inlineThinkText) = splitInlineThinkSegments(fullRawText, isFinal = false)
 
-        val fullReasoning =
+        val fullStructReasoning =
             updatedAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().joinToString("") { it.reasoning }
-        if (fullReasoning.length > prevReasoningLen) {
-            val delta = fullReasoning.substring(prevReasoningLen)
+        if (fullStructReasoning.length > prevReasoningLen) {
+            val delta = fullStructReasoning.substring(prevReasoningLen)
             reasoningText.append(delta)
             events.add(GeminiEvent.Thought(extractThoughtSubject(delta), delta))
+        }
+        if (inlineThinkText.length > emittedInlineThinkLen) {
+            val delta = inlineThinkText.substring(emittedInlineThinkLen)
+            emittedInlineThinkLen = inlineThinkText.length
+            reasoningText.append(delta)
+            events.add(GeminiEvent.Thought(extractThoughtSubject(delta), delta))
+        }
+        if (visibleText.length > emittedVisibleLen) {
+            val delta = visibleText.substring(emittedVisibleLen)
+            emittedVisibleLen = visibleText.length
+            responseText.append(delta)
+            events.add(GeminiEvent.Content(delta))
         }
 
         chunk.usage?.let { events.add(GeminiEvent.UsageUpdate(it)) }
@@ -99,6 +109,19 @@ class Turn(private val promptId: String) {
 
     fun finalizeStream(): GeminiEvent {
         val lastAssistant = assembled.drop(1).lastOrNull { it.role == MessageRole.ASSISTANT }
+        val fullRawText =
+            lastAssistant?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty()
+        val (visibleText, inlineThinkText) = splitInlineThinkSegments(fullRawText, isFinal = true)
+        if (inlineThinkText.length > emittedInlineThinkLen) {
+            val tail = inlineThinkText.substring(emittedInlineThinkLen)
+            emittedInlineThinkLen = inlineThinkText.length
+            reasoningText.append(tail)
+        }
+        if (visibleText.length > emittedVisibleLen) {
+            val tail = visibleText.substring(emittedVisibleLen)
+            emittedVisibleLen = visibleText.length
+            responseText.append(tail)
+        }
         val rawTools = lastAssistant?.parts?.filterIsInstance<UIMessagePart.Tool>().orEmpty()
         pendingToolCalls.clear()
         var seenFirst = false
@@ -166,5 +189,54 @@ class Turn(private val promptId: String) {
     private fun extractThoughtSubject(chunk: String): String {
         val match = Regex("""\*\*([^*]{2,64})\*\*""").find(chunk)
         return match?.groupValues?.getOrNull(1)?.trim() ?: "Thinking"
+    }
+
+    private fun splitInlineThinkSegments(raw: String, isFinal: Boolean): Pair<String, String> {
+        if (!raw.contains('<')) return raw to ""
+        val visible = StringBuilder()
+        val thought = StringBuilder()
+        var idx = 0
+        var inThink = false
+        while (idx < raw.length) {
+            if (!inThink) {
+                val openIdx = raw.indexOf("<think>", idx, ignoreCase = true)
+                if (openIdx < 0) {
+                    val tail = raw.substring(idx)
+                    if (!isFinal && looksLikePartialTagPrefix(tail, "<think>")) {
+                        val cut = tail.lastIndexOf('<')
+                        visible.append(tail.substring(0, cut))
+                    } else {
+                        visible.append(tail)
+                    }
+                    break
+                }
+                visible.append(raw.substring(idx, openIdx))
+                idx = openIdx + 7
+                inThink = true
+            } else {
+                val closeIdx = raw.indexOf("</think>", idx, ignoreCase = true)
+                if (closeIdx < 0) {
+                    val tail = raw.substring(idx)
+                    if (!isFinal && looksLikePartialTagPrefix(tail, "</think>")) {
+                        val cut = tail.lastIndexOf('<')
+                        thought.append(tail.substring(0, cut))
+                    } else {
+                        thought.append(tail)
+                    }
+                    break
+                }
+                thought.append(raw.substring(idx, closeIdx))
+                idx = closeIdx + 8
+                inThink = false
+            }
+        }
+        return visible.toString() to thought.toString()
+    }
+
+    private fun looksLikePartialTagPrefix(tail: String, tag: String): Boolean {
+        val ltIdx = tail.lastIndexOf('<')
+        if (ltIdx < 0) return false
+        val suffix = tail.substring(ltIdx).lowercase()
+        return suffix.length < tag.length && tag.startsWith(suffix)
     }
 }

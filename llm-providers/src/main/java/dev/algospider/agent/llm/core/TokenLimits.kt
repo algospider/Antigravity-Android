@@ -2,6 +2,7 @@ package dev.algospider.agent.llm.core
 
 import dev.algospider.agent.llm.models.UIMessage
 import dev.algospider.agent.llm.models.UIMessagePart
+import dev.algospider.agent.llm.providers.registry.ModelsDevCatalog
 import kotlin.math.ceil
 
 /**
@@ -18,6 +19,9 @@ object TokenLimits {
     const val GPT5_TOKEN_LIMIT = 400_000
 
     fun tokenLimit(modelId: String): Int {
+        ModelsDevCatalog.lookupContextLimit(modelId)?.let {
+            return it
+        }
         val m = modelId.trim().lowercase()
         return when {
             m.isEmpty() -> DEFAULT_TOKEN_LIMIT
@@ -29,6 +33,8 @@ object TokenLimits {
             m.contains("gpt-5") || m.contains("o3") || m.contains("o4") -> GPT5_TOKEN_LIMIT
             m.contains("gpt-4.1") -> 1_047_576
             m.contains("gpt-4") || m.contains("o1") -> OPENAI_DEFAULT_TOKEN_LIMIT
+            m.contains("nemotron-3") || m.contains("kimi-k2") -> 256_000
+            m.contains("nemotron") || m.contains("llama-3") || m.contains("llama-4") || m.contains("grok") -> 128_000
             m.contains("qwen3") || m.contains("qwen-plus") || m.contains("qwen-max") -> 128_000
             else -> DEFAULT_TOKEN_LIMIT
         }

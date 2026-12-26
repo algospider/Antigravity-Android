@@ -3,6 +3,7 @@ package dev.algospider.agent.kernel.scheduler
 import dev.algospider.agent.kernel.ToolStepStatus
 import dev.algospider.agent.kernel.confirmation.ConfirmationDecision
 import dev.algospider.agent.kernel.confirmation.ConfirmationOutcome
+import dev.algospider.agent.kernel.policy.ToolKind
 import dev.algospider.agent.kernel.services.HookDecision
 import dev.algospider.agent.kernel.services.HookSystem
 import dev.algospider.agent.kernel.tools.ToolExecutionContext
@@ -283,6 +284,14 @@ class Scheduler(
             )
         )
 
+        if (
+            (inv.kind == ToolKind.EDIT || inv.kind == ToolKind.DELETE) &&
+                policyRequest.filePaths.isNotEmpty() &&
+                req.toolName != "checkpoint_restore"
+        ) {
+            context.checkpointService?.captureAutoBeforeEdit(req.toolName, policyRequest.filePaths, title)
+        }
+
         val execResult =
             runCatching {
                     inv.execute(
@@ -294,6 +303,10 @@ class Scheduler(
                 .getOrElse { t ->
                     ToolExecutionResult("Tool execution exception in '${req.toolName}': ${t.message}", isError = true)
                 }
+
+        if (!execResult.isError && execResult.modifiedFiles.isNotEmpty()) {
+            context.repoMapService?.invalidate()
+        }
 
         val elapsedMs = System.currentTimeMillis() - startedAt
         val finalStatus = if (execResult.isError) SchedulerCallStatus.ERROR else SchedulerCallStatus.SUCCESS

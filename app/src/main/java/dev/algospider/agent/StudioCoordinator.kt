@@ -31,9 +31,11 @@ import dev.algospider.agent.llm.core.ProviderUrlNormalizer
 import dev.algospider.agent.llm.models.UIMessagePart
 import dev.algospider.agent.llm.providers.Model
 import dev.algospider.agent.llm.providers.ModelAbility
-import dev.algospider.agent.llm.providers.Provider
 import dev.algospider.agent.llm.providers.ProviderManager
 import dev.algospider.agent.llm.providers.ProviderSetting
+import dev.algospider.agent.llm.providers.registry.ModelRegistry
+import dev.algospider.agent.llm.providers.registry.ModelsDevCatalog
+import dev.algospider.agent.llm.providers.registry.ModelsDevCatalog.toProviderModel
 import dev.algospider.agent.mcp.DynamicMcpClient
 import dev.algospider.agent.mcp.McpServerProfile
 import dev.algospider.agent.mcp.McpTransportKind
@@ -144,6 +146,10 @@ class StudioCoordinator(
 
     private val _modelFetchStatus = MutableStateFlow<String?>(null)
     val modelFetchStatus: StateFlow<String?> = _modelFetchStatus.asStateFlow()
+
+    private val _catalogProviders =
+        MutableStateFlow<List<ModelsDevCatalog.CatalogProvider>>(ModelsDevCatalog.getCachedProviders())
+    val catalogProviders: StateFlow<List<ModelsDevCatalog.CatalogProvider>> = _catalogProviders.asStateFlow()
 
     private val _permissions = MutableStateFlow<PermissionStatusSnapshot?>(null)
     val permissions: StateFlow<PermissionStatusSnapshot?> = _permissions.asStateFlow()
@@ -575,6 +581,11 @@ class StudioCoordinator(
                 provider.copy(baseUrl = ProviderUrlNormalizer.normalizeGoogleBaseUrl(provider.baseUrl))
         }
 
+    private fun inferAbilities(modelId: String): List<ModelAbility> {
+        val known = ModelRegistry.MODEL_ABILITIES.getData(modelId)
+        return known.ifEmpty { listOf(ModelAbility.TOOL, ModelAbility.REASONING) }
+    }
+
     private fun buildOrUpdatePresetProvider(
         existing: ProviderSetting?,
         preset: ProviderPreset,
@@ -584,20 +595,26 @@ class StudioCoordinator(
     ): ProviderSetting {
         val provId = existing?.id ?: Uuid.random()
         val preserved = existing?.models.orEmpty().filter { it.modelId != cleanModel }
+        val cachedCatalogModels =
+            preset.catalogId
+                .takeIf { it.isNotBlank() }
+                ?.let { ModelsDevCatalog.getCachedProvider(it)?.models.orEmpty().take(40) }
+                .orEmpty()
+                .filter { cm -> cm.id != cleanModel && preserved.none { it.modelId == cm.id } }
+                .map { it.toProviderModel() }
         val defaults =
             preset.sampleModels
-                .filter { id -> id != cleanModel && preserved.none { it.modelId == id } }
-                .map {
-                    Model(modelId = it, displayName = it, abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING))
+                .filter { id ->
+                    id != cleanModel &&
+                        preserved.none { it.modelId == id } &&
+                        cachedCatalogModels.none { it.modelId == id }
                 }
+                .map { Model(modelId = it, displayName = it, abilities = inferAbilities(it)) }
         val models =
-            listOf(
-                Model(
-                    modelId = cleanModel,
-                    displayName = cleanModel,
-                    abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
-                )
-            ) + preserved + defaults
+            listOf(Model(modelId = cleanModel, displayName = cleanModel, abilities = inferAbilities(cleanModel))) +
+                preserved +
+                defaults +
+                cachedCatalogModels
         return when (preset.kind) {
             ProviderPresetKind.GOOGLE ->
                 ProviderSetting.Google(
@@ -628,6 +645,96 @@ class StudioCoordinator(
                 )
         }
     }
+
+    fun syncOpenCodeCatalog() =
+        scope.launch {
+            _modelFetchStatus.value = "Syncing OpenCode models.dev catalog…"
+            ModelsDevCatalog.fetchCatalog(providerManager.httpClient)
+                .onSuccess { catalog ->
+                    _catalogProviders.value = catalog
+                    val totalModels = catalog.sumOf { it.models.size }
+                    _modelFetchStatus.value =
+                        "Synced ${catalog.size} OpenCode providers ($totalModels models) from models.dev"
+                }
+                .onFailure { err ->
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    _modelFetchStatus.value = "Fetch failed: $detail"
+                }
+        }
+
+    fun applyCatalogProvider(catalogProvider: ModelsDevCatalog.CatalogProvider, apiKey: String = "") =
+        scope.launch {
+            val matchingPreset =
+                ProviderPreset.entries.firstOrNull { it.catalogId.equals(catalogProvider.id, ignoreCase = true) }
+            val kind =
+                when {
+                    matchingPreset != null -> matchingPreset.kind
+                    catalogProvider.id.equals("google", ignoreCase = true) -> ProviderPresetKind.GOOGLE
+                    catalogProvider.id.equals("anthropic", ignoreCase = true) -> ProviderPresetKind.CLAUDE
+                    else -> ProviderPresetKind.OPENAI_COMPAT
+                }
+            val rawUrl =
+                catalogProvider.apiBaseUrl.ifBlank { matchingPreset?.defaultBaseUrl ?: "https://api.openai.com/v1" }
+            val cleanUrl = normalizeBaseUrl(kind, rawUrl)
+            val catalogModels =
+                catalogProvider.models
+                    .filter { it.textOutput }
+                    .ifEmpty { catalogProvider.models }
+                    .take(80)
+                    .map { it.toProviderModel() }
+            if (catalogModels.isEmpty()) return@launch
+            val displayName = matchingPreset?.displayName ?: catalogProvider.name
+            val primaryModel = catalogModels.first().modelId
+            configStore.update { cfg ->
+                val existing = cfg.providers.firstOrNull { it.name.equals(displayName, ignoreCase = true) }
+                val existingKey =
+                    when (existing) {
+                        is ProviderSetting.Google -> existing.apiKey
+                        is ProviderSetting.Claude -> existing.apiKey
+                        is ProviderSetting.OpenAI -> existing.apiKey
+                        null -> ""
+                    }
+                val cleanKey = apiKey.trim().ifEmpty { existingKey }
+                val provId = existing?.id ?: Uuid.random()
+                val updatedProv =
+                    when (kind) {
+                        ProviderPresetKind.GOOGLE ->
+                            ProviderSetting.Google(
+                                id = provId,
+                                name = displayName,
+                                apiKey = cleanKey,
+                                baseUrl = cleanUrl,
+                                enabled = true,
+                                models = catalogModels,
+                            )
+                        ProviderPresetKind.CLAUDE ->
+                            ProviderSetting.Claude(
+                                id = provId,
+                                name = displayName,
+                                apiKey = cleanKey,
+                                baseUrl = cleanUrl,
+                                enabled = true,
+                                models = catalogModels,
+                            )
+                        ProviderPresetKind.OPENAI_COMPAT ->
+                            ProviderSetting.OpenAI(
+                                id = provId,
+                                name = displayName,
+                                apiKey = cleanKey,
+                                baseUrl = cleanUrl,
+                                enabled = true,
+                                models = catalogModels,
+                            )
+                    }
+                val others = cfg.providers.filterNot { it.id == updatedProv.id }
+                cfg.copy(
+                    providers = listOf(updatedProv) + others,
+                    activeProviderId = updatedProv.id.toString(),
+                    activeModelId = primaryModel,
+                )
+            }
+            _toastBanner.value = "Imported ${displayName} (${catalogModels.size} models)"
+        }
 
     fun upsertProvider(preset: ProviderPreset, apiKey: String, baseUrl: String, customModelId: String) =
         scope.launch {
@@ -671,11 +778,10 @@ class StudioCoordinator(
         scope.launch { fetchLiveModelsInternal(providerSetting) }
     }
 
-    @Suppress("UNCHECKED_CAST")
     private suspend fun fetchLiveModelsInternal(providerSetting: ProviderSetting) {
         val normalizedSetting = normalizeProviderSetting(providerSetting)
         _modelFetchStatus.value = "Fetching models from ${normalizedSetting.name}…"
-        val provider = providerManager.getProviderByType(normalizedSetting) as Provider<ProviderSetting>
+        val provider = providerManager.getProviderByType(normalizedSetting)
         runCatching { provider.listModels(normalizedSetting) }
             .onSuccess { fetched ->
                 if (fetched.isEmpty()) {

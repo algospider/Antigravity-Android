@@ -120,18 +120,21 @@ class ContextAndLoopServicesTest {
     }
 
     @Test
-    fun `canonical loop detection catches reordered JSON keys while exempting successful polling`() {
+    fun `canonical loop detection catches reordered JSON keys while exempting successful polling and transparent bookkeeping`() {
         val loopService = LoopDetectionService()
         assertThat(loopService.recordToolCallAndCheck("grep_search", """{"a":1,"b":2}""").detected).isFalse()
+        // Bookkeeping tools interleaved between identical calls must not reset consecutive repeat detection
+        assertThat(loopService.recordToolCallAndCheck("write_todos", """{"todos":[]}""").detected).isFalse()
         assertThat(loopService.recordToolCallAndCheck("grep_search", """{"b":2,"a":1}""").detected).isFalse()
+        assertThat(loopService.recordToolCallAndCheck("update_focus", """{"focus":"searching"}""").detected).isFalse()
+        val third = loopService.recordToolCallAndCheck("grep_search", """{"a":1, "b":2}""")
+        assertThat(third.detected).isTrue()
+        assertThat(third.recoverable).isTrue()
+
         // read_terminal success resets the consecutive chain cleanly
         assertThat(loopService.recordToolCallAndCheck("read_terminal", """{"lines":50}""", isError = false).detected)
             .isFalse()
         assertThat(loopService.recordToolCallAndCheck("grep_search", """{"a":1,"b":2}""").detected).isFalse()
-        assertThat(loopService.recordToolCallAndCheck("grep_search", """{"b":2,"a":1}""").detected).isFalse()
-        val third = loopService.recordToolCallAndCheck("grep_search", """{"a":1, "b":2}""")
-        assertThat(third.detected).isTrue()
-        assertThat(third.recoverable).isTrue()
     }
 
     @Test

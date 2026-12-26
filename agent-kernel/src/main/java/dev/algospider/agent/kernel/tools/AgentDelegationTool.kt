@@ -246,10 +246,16 @@ object CoreToolRegistrar {
         registry.registerAlias("find_files", "glob")
         registry.register(GrepSearchTool())
         registry.register(SearchSymbolsTool())
+        registry.register(RepoMapTool())
+        registry.register(FileOutlineTool())
+        registry.register(FindReferencesTool())
+        registry.register(SemanticCodeSearchTool())
+        registry.registerAlias("code_search", "semantic_code_search")
 
-        // Execution, Git, Network tools
+        // Execution, Git, Diagnostics, Network tools
         registry.register(ShellTool())
         registry.registerAlias("run_shell", "run_shell_command")
+        registry.register(RunDiagnosticsTool())
         registry.register(StartServerTool())
         registry.register(StopServerTool())
         registry.register(ReadTerminalTool())
@@ -257,11 +263,12 @@ object CoreToolRegistrar {
         registry.register(GitDiffTool())
         registry.register(GitLogTool())
         registry.register(GitCommitTool())
+        registry.register(GitBranchCheckoutTool())
         registry.register(WebFetchTool())
         registry.register(WebSearchTool())
         registry.registerAlias("web_search", "google_web_search")
 
-        // Planning, Tracking, Focus, Topic, Elicitation, Memory, Skills, Archive
+        // Planning, Tracking, Focus, Topic, Elicitation, Memory, Checkpoints, Skills, Archive
         registry.register(EnterPlanModeTool())
         registry.register(ExitPlanModeTool())
         registry.register(WriteTodosTool())
@@ -274,8 +281,13 @@ object CoreToolRegistrar {
         registry.register(UpdateTopicTool())
         registry.register(AskUserTool())
         registry.register(SaveMemoryTool())
+        registry.register(RecallMemoryTool())
+        registry.register(SearchPastMissionsTool())
         registry.register(ActivateSkillTool())
         registry.register(ReadEarlierTool())
+        registry.register(CheckpointSaveTool())
+        registry.register(CheckpointListTool())
+        registry.register(CheckpointRestoreTool())
 
         // Browser & Artifacts
         registry.register(BrowserOpenTool())

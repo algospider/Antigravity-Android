@@ -34,7 +34,7 @@ Original Kotlin, Android Compose, and Rust wrapper source code in this repositor
    - Model Context Protocol Kotlin SDK (MIT)
 
 8. **Architectural Inspiration & Clean-Room Ports**
-   - Agent loop, policy engine, workspace context management, and provider abstractions draw clean-room architectural inspiration from open-source coding agents (`google-gemini/gemini-cli`, `anomalyco/opencode`, `deepseek-ai/deepseek-harness`) implemented from scratch in Kotlin.
+   - Agent loop, policy engine, workspace context management, repository mapping, checkpoints, catalog metadata, and provider abstractions draw clean-room architectural inspiration from open-source coding agents and registries (`google-gemini/gemini-cli`, `anomalyco/opencode`, `models.dev`, `deepseek-ai/deepseek-harness`, `Aider`, `Cline`, `kuafuai/andee`) implemented from scratch in Kotlin.
 
 ## Trademark Disclaimer
 "Gemini", "Claude", "OpenAI", "DeepSeek", "Ubuntu", and related product names remain the trademarks of their respective owners and are used solely to identify compatible API endpoints or guest Linux distributions.

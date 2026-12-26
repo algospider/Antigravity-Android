@@ -225,6 +225,20 @@ class GeminiClient(
                     excludedTools = excludedTools,
                 )
 
+            val initialRepoMap =
+                if (
+                    chat.getHistory(curated = false).isEmpty() &&
+                        toolContext.messageBus.turnOrigin == TurnOrigin.USER &&
+                        toolContext.repoMapService != null
+                ) {
+                    toolContext.repoMapService
+                        .generateRepoMap(maxChars = 1400)
+                        .takeIf { it.startsWith("# Repository Map") }
+                        .orEmpty()
+                } else {
+                    ""
+                }
+
             val nowIso = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
             val userEnvelope =
                 PromptProvider.buildUserTurnEnvelope(
@@ -234,6 +248,7 @@ class GeminiClient(
                     activeTodosSummary = activeTodosSummary,
                     attachmentsSummary = attachmentsSummary,
                     resumedInterruptionNotice = resumedInterruptionNotice,
+                    repoMapSummary = initialRepoMap,
                 )
 
             var nextInputTurn: HistoryTurn? =
@@ -609,6 +624,7 @@ class GeminiClient(
     private fun isVerificationOutcome(toolName: String, argsJson: String): Boolean =
         when (toolName) {
             "run_shell_command",
+            "run_diagnostics",
             "browser_inspect",
             "browser_console_logs",
             "browser_eval" -> true

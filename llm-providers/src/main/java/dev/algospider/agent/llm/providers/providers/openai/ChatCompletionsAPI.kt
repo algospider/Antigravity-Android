@@ -53,6 +53,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -72,55 +73,67 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         params: TextGenerationParams,
     ): MessageChunk =
         withContext(Dispatchers.IO) {
-            val requestBody =
-                buildChatCompletionRequest(messages = messages, params = params, providerSetting = providerSetting)
-
             val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
             val apiKey = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-            val reqBuilder =
-                Request.Builder()
-                    .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
-                    .headers(params.customHeaders.toHeaders())
-                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                    .configureReferHeaders(normalizedBaseUrl)
-            if (apiKey.isNotBlank()) {
-                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            var lastErrorMsg = "Unknown request failure"
+
+            for (compatLevel in 0..2) {
+                val requestBody =
+                    buildChatCompletionRequest(
+                        messages = messages,
+                        params = params,
+                        providerSetting = providerSetting,
+                        stream = false,
+                        compatStripLevel = compatLevel,
+                    )
+                val reqBuilder =
+                    Request.Builder()
+                        .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
+                        .headers(params.customHeaders.toHeaders())
+                        .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                        .configureReferHeaders(normalizedBaseUrl)
+                if (apiKey.isNotBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+                }
+                val request = reqBuilder.build()
+
+                Log.i(TAG, "generateText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
+
+                val response = client.newCall(request).await()
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    lastErrorMsg = "HTTP ${response.code} ${bodyStr.take(360)}".trim()
+                    if (compatLevel < 2 && response.code in listOf(400, 422) && shouldRetryWithCompatStrip(bodyStr)) {
+                        continue
+                    }
+                    throw Exception("Failed to get response: $lastErrorMsg")
+                }
+
+                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+                val choice = bodyJson["choices"]?.jsonArray?.getOrNull(0)?.jsonObjectOrNull ?: error("choices is null")
+
+                val message = choice["message"]?.jsonObjectOrNull ?: throw Exception("message is null")
+                val finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
+
+                return@withContext MessageChunk(
+                    id = id,
+                    model = model,
+                    choices =
+                        listOf(
+                            UIMessageChoice(
+                                index = 0,
+                                delta = null,
+                                message = parseMessage(message),
+                                finishReason = finishReason,
+                            )
+                        ),
+                    usage = usage,
+                )
             }
-            val request = reqBuilder.build()
-
-            Log.i(TAG, "generateText: ${json.encodeToString(requestBody)}")
-
-            val response = client.newCall(request).await()
-            if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
-            }
-
-            val bodyStr = response.body?.string() ?: ""
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-            // 从 JsonObject 中提取必要的信息
-            val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
-            val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-            val choice = bodyJson["choices"]?.jsonArray?.get(0)?.jsonObject ?: error("choices is null")
-
-            val message = choice["message"]?.jsonObject ?: throw Exception("message is null")
-            val finishReason = choice["finish_reason"]?.jsonPrimitive?.content ?: "unknown"
-            val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
-
-            MessageChunk(
-                id = id,
-                model = model,
-                choices =
-                    listOf(
-                        UIMessageChoice(
-                            index = 0,
-                            delta = null,
-                            message = parseMessage(message),
-                            finishReason = finishReason,
-                        )
-                    ),
-                usage = usage,
-            )
+            throw Exception("Failed to get response: $lastErrorMsg")
         }
 
     override suspend fun streamText(
@@ -128,99 +141,135 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<MessageChunk> = callbackFlow {
-        val requestBody =
-            buildChatCompletionRequest(
-                messages = messages,
-                params = params,
-                providerSetting = providerSetting,
-                stream = true,
-            )
-
         val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
         val apiKey = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-        val reqBuilder =
-            Request.Builder()
-                .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
-                .headers(params.customHeaders.toHeaders())
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                .addHeader("Content-Type", "application/json")
-                .configureReferHeaders(normalizedBaseUrl)
-        if (apiKey.isNotBlank()) {
-            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-        }
-        val request = reqBuilder.build()
+        val factory = EventSources.createFactory(client)
+        var activeEventSource: EventSource? = null
+        var emittedAnyChunk = false
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        fun startAttempt(compatLevel: Int) {
+            val requestBody =
+                buildChatCompletionRequest(
+                    messages = messages,
+                    params = params,
+                    providerSetting = providerSetting,
+                    stream = true,
+                    compatStripLevel = compatLevel,
+                )
+            val reqBuilder =
+                Request.Builder()
+                    .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
+                    .headers(params.customHeaders.toHeaders())
+                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                    .addHeader("Content-Type", "application/json")
+                    .configureReferHeaders(normalizedBaseUrl)
+            if (apiKey.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            }
+            val request = reqBuilder.build()
+            Log.i(TAG, "streamText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
 
-        // just for debugging response body
-        // println(client.newCall(request).await().body?.string())
-
-        val listener =
-            object : EventSourceListener() {
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                    if (data == "[DONE]") {
-                        println("[onEvent] (done) 结束流: $data")
-                        close()
-                        return
-                    }
-                    Log.d(TAG, "onEvent: $data")
-                    data
-                        .trim()
-                        .split("\n")
-                        .filter { it.isNotBlank() }
-                        .map { json.parseToJsonElement(it).jsonObject }
-                        .forEach {
-                            if (it["error"] != null) {
-                                val error = it["error"]!!.parseErrorDetail()
-                                throw error
-                            }
-                            val id = it["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val model = it["model"]?.jsonPrimitive?.contentOrNull ?: ""
-
-                            val choices = it["choices"]?.jsonArray ?: JsonArray(emptyList())
-                            val choiceList = buildList {
-                                if (choices.isNotEmpty()) {
-                                    val choice = choices[0].jsonObject
-                                    val message =
-                                        choice["delta"]?.jsonObject
-                                            ?: choice["message"]?.jsonObject
-                                            ?: throw Exception("delta/message is null")
-                                    val finishReason =
-                                        choice["finish_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-                                    add(
-                                        UIMessageChoice(
-                                            index = 0,
-                                            delta = parseMessage(message),
-                                            message = null,
-                                            finishReason = finishReason,
-                                        )
+            val listener =
+                object : EventSourceListener() {
+                    override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                        if (data.trim() == "[DONE]") {
+                            close()
+                            return
+                        }
+                        data
+                            .trim()
+                            .split("\n")
+                            .filter { it.isNotBlank() }
+                            .forEach { rawLine ->
+                                val cleanJson = rawLine.removePrefix("data:").trim()
+                                if (cleanJson.isEmpty() || cleanJson == "[DONE]") return@forEach
+                                val root =
+                                    runCatching { json.parseToJsonElement(cleanJson).jsonObjectOrNull }.getOrNull()
+                                        ?: return@forEach
+                                if (root["error"] != null) {
+                                    throw root["error"]!!.parseErrorDetail()
+                                }
+                                val chunkId = root["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                                val model = root["model"]?.jsonPrimitive?.contentOrNull ?: ""
+                                val choices = root["choices"]?.jsonArrayOrNull ?: JsonArray(emptyList())
+                                val choiceList = buildList {
+                                    if (choices.isNotEmpty()) {
+                                        val choice = choices[0].jsonObjectOrNull ?: return@buildList
+                                        val message =
+                                            choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull
+                                        val finishReason =
+                                            choice["finish_reason"]?.jsonPrimitive?.contentOrNull
+                                                ?: if (message == null) null else "unknown"
+                                        if (message != null || finishReason != null) {
+                                            add(
+                                                UIMessageChoice(
+                                                    index = 0,
+                                                    delta =
+                                                        if (message != null) parseMessage(message)
+                                                        else
+                                                            UIMessage(
+                                                                role = MessageRole.ASSISTANT,
+                                                                parts = emptyList(),
+                                                            ),
+                                                    message = null,
+                                                    finishReason = finishReason,
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                                val usage = parseTokenUsage(root["usage"] as? JsonObject)
+                                if (choiceList.isNotEmpty() || usage != null) {
+                                    emittedAnyChunk = true
+                                    trySend(
+                                        MessageChunk(id = chunkId, model = model, choices = choiceList, usage = usage)
                                     )
                                 }
                             }
-                            val usage = parseTokenUsage(it["usage"] as? JsonObject)
+                    }
 
-                            val messageChunk = MessageChunk(id = id, model = model, choices = choiceList, usage = usage)
-                            trySend(messageChunk)
+                    override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                        val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
+                        val msg = failure.message.orEmpty()
+                        Log.w(TAG, "onFailure(compat=$compatLevel): $msg")
+                        if (
+                            !emittedAnyChunk &&
+                                compatLevel < 2 &&
+                                response?.code in listOf(400, 422) &&
+                                shouldRetryWithCompatStrip(msg)
+                        ) {
+                            runCatching { eventSource.cancel() }
+                            startAttempt(compatLevel + 1)
+                            return
                         }
+                        close(failure)
+                    }
+
+                    override fun onClosed(eventSource: EventSource) {
+                        close()
+                    }
                 }
-
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                    Log.w(TAG, "onFailure: ${failure.message}")
-                    close(failure)
-                }
-
-                override fun onClosed(eventSource: EventSource) {
-                    close()
-                }
-            }
-
-        val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
-
-        awaitClose {
-            println("[awaitClose] 关闭eventSource ")
-            eventSource.cancel()
+            activeEventSource = factory.newEventSource(request, listener)
         }
+
+        startAttempt(0)
+
+        awaitClose { activeEventSource?.cancel() }
+    }
+
+    private fun shouldRetryWithCompatStrip(errorText: String): Boolean {
+        val low = errorText.lowercase()
+        return low.contains("extra inputs are not permitted") ||
+            low.contains("unrecognized") ||
+            low.contains("unknown") ||
+            low.contains("unsupported") ||
+            low.contains("reasoning") ||
+            low.contains("thinking") ||
+            low.contains("chat_template") ||
+            low.contains("stream_options") ||
+            low.contains("temperature") ||
+            low.contains("top_p") ||
+            low.contains("invalid")
     }
 
     private fun buildChatCompletionRequest(
@@ -228,43 +277,47 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         params: TextGenerationParams,
         providerSetting: ProviderSetting.OpenAI,
         stream: Boolean = false,
+        compatStripLevel: Int = 0,
     ): JsonObject {
-        val host = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl).toHttpUrlOrNull()?.host ?: ""
+        val host =
+            ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
+                .toHttpUrlOrNull()
+                ?.host
+                ?.lowercase()
+                .orEmpty()
+        val replayReasoning =
+            compatStripLevel == 0 && providerSetting.includeHistoryReasoning && host in REASONING_CONTENT_REPLAY_HOSTS
+
         return buildJsonObject {
                 put("model", params.model.modelId)
-                put("messages", buildMessages(messages, providerSetting.includeHistoryReasoning))
+                put("messages", buildMessages(messages, includeHistoryReasoning = replayReasoning))
 
-                if (isModelAllowTemperature(params.model)) {
+                if (compatStripLevel < 2 && isModelAllowTemperature(params.model)) {
                     if (params.temperature != null) put("temperature", params.temperature)
                     if (params.topP != null) put("top_p", params.topP)
                 }
                 if (params.maxTokens != null) put("max_tokens", params.maxTokens)
 
                 put("stream", stream)
-                if (stream) {
-                    if (host != "api.mistral.ai") { // mistral 不支持 stream_options
-                        put("stream_options", buildJsonObject { put("include_usage", true) })
-                    }
+                if (stream && compatStripLevel == 0 && host != "api.mistral.ai") {
+                    put("stream_options", buildJsonObject { put("include_usage", true) })
                 }
 
-                // open router适配
-                if (host == "openrouter.ai") {
-                    if (params.model.outputModalities.contains(Modality.IMAGE)) {
-                        put(
-                            "modalities",
-                            buildJsonArray {
-                                add("image")
-                                add("text")
-                            },
-                        )
-                    }
+                if (host == "openrouter.ai" && params.model.outputModalities.contains(Modality.IMAGE)) {
+                    put(
+                        "modalities",
+                        buildJsonArray {
+                            add("image")
+                            add("text")
+                        },
+                    )
                 }
 
-                if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                if (compatStripLevel == 0 && params.model.abilities.contains(ModelAbility.REASONING)) {
                     val level = params.reasoningLevel
+                    val lowId = params.model.modelId.lowercase()
                     when (host) {
                         "openrouter.ai" -> {
-                            // https://openrouter.ai/docs/use-cases/reasoning-tokens
                             put(
                                 "reasoning",
                                 buildJsonObject {
@@ -278,78 +331,25 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                         }
 
                         "dashscope.aliyuncs.com" -> {
-                            // 阿里云百炼
-                            // https://bailian.console.aliyun.com/console?tab=doc#/doc/?type=model&url=https%3A%2F%2Fhelp.aliyun.com%2Fdocument_detail%2F2870973.html&renderType=iframe
                             put("enable_thinking", level.isEnabled)
                             if (level != ReasoningLevel.AUTO) put("thinking_budget", level.budgetTokens)
                         }
 
-                        "ark.cn-beijing.volces.com" -> {
-                            // 豆包 (火山)
-                            put(
-                                "thinking",
-                                buildJsonObject { put("type", if (!level.isEnabled) "disabled" else "enabled") },
-                            )
-                        }
-
-                        "api.mistral.ai" -> {
-                            // Mistral 不支持
-                        }
-
-                        "chat.intern-ai.org.cn" -> {
-                            // 书生
-                            // https://internlm.intern-ai.org.cn/api/document?lang=zh
-                            put("thinking_mode", level.isEnabled)
-                        }
-
-                        "api.siliconflow.cn" -> {
-                            // https://docs.siliconflow.cn/cn/userguide/capabilities/reasoning#3-1-api-%E5%8F%82%E6%95%B0
-                            val modelId = params.model.modelId
-                            val siliconflowThinkingModels =
-                                setOf(
-                                    "Pro/moonshotai/Kimi-K2.5",
-                                    "Pro/zai-org/GLM-5",
-                                    "Pro/zai-org/GLM-5.1",
-                                    "Pro/zai-org/GLM-4.7",
-                                    "deepseek-ai/DeepSeek-V3.2",
-                                    "Pro/deepseek-ai/DeepSeek-V3.2",
-                                    "Qwen/Qwen3.5-397B-A17B",
-                                    "Qwen/Qwen3.5-122B-A10B",
-                                    "Qwen/Qwen3.5-35B-A3B",
-                                    "Qwen/Qwen3.5-27B",
-                                    "Qwen/Qwen3.5-9B",
-                                    "Qwen/Qwen3.5-4B",
-                                    "zai-org/GLM-4.6",
-                                    "Qwen/Qwen3-8B",
-                                    "Qwen/Qwen3-14B",
-                                    "Qwen/Qwen3-32B",
-                                    "Qwen/Qwen3-30B-A3B",
-                                    "tencent/Hunyuan-A13B-Instruct",
-                                    "zai-org/GLM-4.5V",
-                                    "deepseek-ai/DeepSeek-V3.1-Terminus",
-                                    "Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
-                                    "deepseek-ai/DeepSeek-V4-Flash",
-                                    "Pro/deepseek-ai/DeepSeek-V4-Flash",
-                                    "deepseek-ai/DeepSeek-V4-Pro",
-                                    "Pro/deepseek-ai/DeepSeek-V4-Pro",
-                                )
-                            if (modelId in siliconflowThinkingModels) {
-                                put("enable_thinking", level.isEnabled)
-                            }
-                        }
-
-                        "open.bigmodel.cn" -> {
-                            put(
-                                "thinking",
-                                buildJsonObject { put("type", if (!level.isEnabled) "disabled" else "enabled") },
-                            )
-                        }
-
+                        "ark.cn-beijing.volces.com",
+                        "open.bigmodel.cn",
                         "api.moonshot.cn" -> {
                             put(
                                 "thinking",
                                 buildJsonObject { put("type", if (!level.isEnabled) "disabled" else "enabled") },
                             )
+                        }
+
+                        "chat.intern-ai.org.cn" -> put("thinking_mode", level.isEnabled)
+
+                        "api.siliconflow.cn" -> {
+                            if (params.model.modelId in SILICONFLOW_THINKING_MODELS) {
+                                put("enable_thinking", level.isEnabled)
+                            }
                         }
 
                         "api.deepseek.com" -> {
@@ -363,30 +363,38 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                         }
 
                         "integrate.api.nvidia.com" -> {
-                            if ("deepseek-v4" in params.model.modelId.lowercase()) {
-                                if (level != ReasoningLevel.AUTO) {
+                            when {
+                                "deepseek-v4" in lowId || "gpt-oss" in lowId -> {
                                     val effort =
                                         when (level) {
-                                            ReasoningLevel.XHIGH -> "max"
-                                            ReasoningLevel.OFF -> "none"
-                                            else -> "high"
+                                            ReasoningLevel.XHIGH -> "high"
+                                            ReasoningLevel.AUTO -> "medium"
+                                            ReasoningLevel.OFF -> "low"
+                                            else -> level.effort
                                         }
                                     put("reasoning_effort", effort)
                                 }
-                            } else {
-                                if (level != ReasoningLevel.AUTO) {
-                                    put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
+                                "nemotron-3" in lowId || "qwen3" in lowId || "qwq" in lowId -> {
+                                    putJsonObject("chat_template_kwargs") { put("enable_thinking", level.isEnabled) }
+                                }
+                                "kimi-k2" in lowId -> {
+                                    putJsonObject("chat_template_kwargs") { put("thinking", level.isEnabled) }
                                 }
                             }
                         }
 
-                        else -> {
-                            // OpenAI 官方
-                            // 文档中，completions API 只支持 "low", "medium", "high"
-                            if (level != ReasoningLevel.AUTO) {
-                                put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
+                        "api.openai.com",
+                        "models.inference.ai.azure.com" -> {
+                            if (
+                                ModelRegistry.OPENAI_O_MODELS.match(params.model.modelId) ||
+                                    ModelRegistry.GPT_5.match(params.model.modelId)
+                            ) {
+                                val effort = if (level == ReasoningLevel.AUTO) "medium" else level.effort
+                                if (effort != "none") put("reasoning_effort", effort)
                             }
                         }
+
+                        else -> Unit
                     }
                 }
 
@@ -674,13 +682,18 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                         val toolCallId = toolCalls.jsonObject["id"]?.jsonPrimitive?.contentOrNull
                         val toolName =
                             toolCalls.jsonObject["function"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                        val argEl = toolCalls.jsonObject["function"]?.jsonObject?.get("arguments")
                         val arguments =
-                            toolCalls.jsonObject["function"]?.jsonObject?.get("arguments")?.jsonPrimitive?.contentOrNull
+                            when (argEl) {
+                                is JsonPrimitive -> argEl.contentOrNull ?: ""
+                                is JsonObject -> argEl.toString()
+                                else -> ""
+                            }
                         add(
                             UIMessagePart.Tool(
                                 toolCallId = toolCallId ?: "",
                                 toolName = toolName ?: "",
-                                input = arguments ?: "",
+                                input = arguments,
                                 output = emptyList(),
                             )
                         )
@@ -738,5 +751,39 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
         val texts = filter { it is UIMessagePart.Text }.size
         return gonnaSend == texts && texts == 1
+    }
+
+    companion object {
+        private val REASONING_CONTENT_REPLAY_HOSTS =
+            setOf("api.deepseek.com", "api.moonshot.cn", "open.bigmodel.cn", "api.siliconflow.cn")
+
+        private val SILICONFLOW_THINKING_MODELS =
+            setOf(
+                "Pro/moonshotai/Kimi-K2.5",
+                "Pro/zai-org/GLM-5",
+                "Pro/zai-org/GLM-5.1",
+                "Pro/zai-org/GLM-4.7",
+                "deepseek-ai/DeepSeek-V3.2",
+                "Pro/deepseek-ai/DeepSeek-V3.2",
+                "Qwen/Qwen3.5-397B-A17B",
+                "Qwen/Qwen3.5-122B-A10B",
+                "Qwen/Qwen3.5-35B-A3B",
+                "Qwen/Qwen3.5-27B",
+                "Qwen/Qwen3.5-9B",
+                "Qwen/Qwen3.5-4B",
+                "zai-org/GLM-4.6",
+                "Qwen/Qwen3-8B",
+                "Qwen/Qwen3-14B",
+                "Qwen/Qwen3-32B",
+                "Qwen/Qwen3-30B-A3B",
+                "tencent/Hunyuan-A13B-Instruct",
+                "zai-org/GLM-4.5V",
+                "deepseek-ai/DeepSeek-V3.1-Terminus",
+                "Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
+                "deepseek-ai/DeepSeek-V4-Flash",
+                "Pro/deepseek-ai/DeepSeek-V4-Flash",
+                "deepseek-ai/DeepSeek-V4-Pro",
+                "Pro/deepseek-ai/DeepSeek-V4-Pro",
+            )
     }
 }

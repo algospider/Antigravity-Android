@@ -433,8 +433,51 @@ object ModelRegistry {
 
     val QWEN_MT = defineModel { tokens("qwen", "mt") }
 
+    private val NVIDIA_NEMOTRON_3 = defineModel {
+        tokens("nemotron", "3")
+        toolReasoningAbility()
+    }
+
+    private val NVIDIA_NEMOTRON = defineModel {
+        tokens("nemotron")
+        toolAbility()
+    }
+
+    private val QWEN_QWQ = defineModel {
+        tokens("qwq")
+        toolReasoningAbility()
+    }
+
+    private val QWEN_2_5_CODER = defineModel {
+        tokens("qwen", "2", "5", "coder")
+        toolAbility()
+    }
+
+    private val LLAMA_3_FAMILY = defineModel {
+        tokens("llama", "3")
+        toolAbility()
+    }
+
+    private val LLAMA_4_FAMILY = defineModel {
+        tokens("llama", "4")
+        visionInput()
+        toolAbility()
+    }
+
+    private val MISTRAL_CODE = defineModel {
+        tokens(tokenRegex("^(codestral|devstral|magistral|mistral)$"))
+        toolReasoningAbility()
+    }
+
     private val ALL_MODELS =
         listOf(
+            NVIDIA_NEMOTRON_3,
+            NVIDIA_NEMOTRON,
+            QWEN_QWQ,
+            QWEN_2_5_CODER,
+            LLAMA_3_FAMILY,
+            LLAMA_4_FAMILY,
+            MISTRAL_CODE,
             GPT4O,
             GPT_4_1,
             OPENAI_O_MODELS,
@@ -512,10 +555,20 @@ object ModelRegistry {
     val MODEL_OUTPUT_MODALITIES = ModelData { modelId -> resolveModalities(modelId) { it.outputModalities } }
 
     val MODEL_ABILITIES = ModelData { modelId ->
-        val abilities = resolveModels(modelId).flatMap { it.abilities }.toSet()
-        buildList {
-            if (ModelAbility.TOOL in abilities) add(ModelAbility.TOOL)
-            if (ModelAbility.REASONING in abilities) add(ModelAbility.REASONING)
+        val staticAbilities =
+            resolveModels(modelId)
+                .flatMap { it.abilities }
+                .toSet()
+                .let { abilities ->
+                    buildList {
+                        if (ModelAbility.TOOL in abilities) add(ModelAbility.TOOL)
+                        if (ModelAbility.REASONING in abilities) add(ModelAbility.REASONING)
+                    }
+                }
+        if (staticAbilities.isNotEmpty()) {
+            staticAbilities
+        } else {
+            ModelsDevCatalog.lookupAbilities(modelId).orEmpty()
         }
     }
 

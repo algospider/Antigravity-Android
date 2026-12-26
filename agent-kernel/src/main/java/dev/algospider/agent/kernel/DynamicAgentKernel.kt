@@ -14,10 +14,12 @@ import dev.algospider.agent.kernel.context.ChatCompressionService
 import dev.algospider.agent.kernel.context.ContextArchive
 import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.context.MemoryContextManager
+import dev.algospider.agent.kernel.context.RepoMapService
 import dev.algospider.agent.kernel.context.ToolOutputMaskingService
 import dev.algospider.agent.kernel.context.ToolOutputSpillService
 import dev.algospider.agent.kernel.core.GeminiChat
 import dev.algospider.agent.kernel.core.GeminiClient
+import dev.algospider.agent.kernel.fs.CheckpointService
 import dev.algospider.agent.kernel.fs.FileObservationTracker
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEngine
@@ -138,6 +140,8 @@ class DynamicAgentKernel(
         val hookSystem: HookSystem,
         val fileObservationTracker: FileObservationTracker,
         val spillService: ToolOutputSpillService,
+        val repoMapService: RepoMapService,
+        val checkpointService: CheckpointService,
         var modelRouter: ModelRouterService,
         var chat: GeminiChat,
         var client: GeminiClient,
@@ -465,6 +469,9 @@ class DynamicAgentKernel(
         val hookSystem = HookSystem()
         val fileObservationTracker = FileObservationTracker()
         val spillService = ToolOutputSpillService(File(stateRoot, "spills/$missionId"))
+        val repoMapService = RepoMapService(workspaceRootProvider)
+        val checkpointService =
+            CheckpointService(workspaceRootProvider, File(stateRoot, "checkpoints/$missionId"), fileObservationTracker)
 
         val (recoveredTurns, recoveredMeta) = recordingService.loadRecoveredSession()
         val chat =
@@ -507,6 +514,8 @@ class DynamicAgentKernel(
                 hookSystem = hookSystem,
                 fileObservationTracker = fileObservationTracker,
                 spillService = spillService,
+                repoMapService = repoMapService,
+                checkpointService = checkpointService,
                 modelRouter = router,
                 chat = chat,
                 client = placeholderClient,
@@ -632,6 +641,8 @@ class DynamicAgentKernel(
             injectionService = runtime.injectionService,
             fileObservationTracker = runtime.fileObservationTracker,
             spillService = runtime.spillService,
+            repoMapService = runtime.repoMapService,
+            checkpointService = runtime.checkpointService,
             onFocusChanged = { focus ->
                 updateMission(missionId) { mission ->
                     mission.copy(statusLabel = focus, updatedAt = System.currentTimeMillis())
@@ -1129,11 +1140,18 @@ class DynamicAgentKernel(
                     "glob",
                     "grep_search",
                     "search_symbols",
+                    "repo_map",
+                    "file_outline",
+                    "find_references",
+                    "semantic_code_search",
+                    "checkpoint_save",
+                    "checkpoint_list",
+                    "checkpoint_restore",
                 )
             )
         }
         if (ToolCapabilityGroup.SHELL !in enabledGroups) {
-            addAll(listOf("run_shell_command", "start_server", "stop_server", "read_terminal"))
+            addAll(listOf("run_shell_command", "run_diagnostics", "start_server", "stop_server", "read_terminal"))
         }
         if (ToolCapabilityGroup.BROWSER !in enabledGroups) {
             addAll(
@@ -1148,7 +1166,7 @@ class DynamicAgentKernel(
             )
         }
         if (ToolCapabilityGroup.GIT !in enabledGroups) {
-            addAll(listOf("git_status", "git_diff", "git_log", "git_commit"))
+            addAll(listOf("git_status", "git_diff", "git_log", "git_commit", "git_branch_checkout"))
         }
         if (ToolCapabilityGroup.WEB !in enabledGroups) {
             addAll(listOf("web_fetch", "google_web_search"))

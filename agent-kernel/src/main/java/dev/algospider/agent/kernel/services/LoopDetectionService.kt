@@ -57,8 +57,18 @@ class LoopDetectionService(
     private var lastConsecutiveSignature = ""
     private var consecutiveSameCount = 0
 
-    private val restartChainOnSuccessTools =
-        setOf("read_terminal", "browser_get_state", "browser_console_logs", "tracker_list_tasks")
+    private val restartChainOnSuccessTools = setOf("read_terminal", "browser_get_state", "browser_console_logs")
+
+    private val transparentBookkeepingTools =
+        setOf(
+            "write_todos",
+            "update_focus",
+            "update_topic",
+            "tracker_create_task",
+            "tracker_update_task",
+            "tracker_list_tasks",
+            "checkpoint_save",
+        )
 
     fun resetForNewUserTurn() {
         toolSignatureHistory.clear()
@@ -83,15 +93,25 @@ class LoopDetectionService(
         isError: Boolean = false,
         errorSnippet: String = "",
     ): LoopDetectionResult {
-        if (!isError && toolName in restartChainOnSuccessTools) {
+        val canonicalName =
+            when (toolName) {
+                "update_task_board",
+                "update_steps" -> "write_todos"
+                else -> toolName
+            }
+        if (!isError && canonicalName in restartChainOnSuccessTools) {
             lastConsecutiveSignature = ""
             consecutiveSameCount = 0
             recentToolErrorSignatures.clear()
             return LoopDetectionResult(detected = false)
         }
+        if (!isError && canonicalName in transparentBookkeepingTools) {
+            // Interleaved planning/status updates must neither count as loops nor mask genuine consecutive repeats.
+            return LoopDetectionResult(detected = false)
+        }
 
         val sortedArgs = canonicalizeJson(canonicalArgsJson)
-        val signature = sha256("$toolName::$sortedArgs")
+        val signature = sha256("$canonicalName::$sortedArgs")
         if (signature == lastConsecutiveSignature) {
             consecutiveSameCount++
         } else {

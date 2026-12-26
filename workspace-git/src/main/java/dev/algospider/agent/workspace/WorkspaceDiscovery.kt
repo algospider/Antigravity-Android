@@ -458,20 +458,29 @@ object WorkspaceDiscovery {
 
     private fun buildGlobMatcher(pattern: String, caseSensitive: Boolean): java.nio.file.PathMatcher {
         val clean = pattern.trim().removePrefix("./")
-        val syntax =
-            if (caseSensitive) {
-                "glob:$clean"
-            } else {
-                "glob:${clean}"
+        val fs = FileSystems.getDefault()
+        val expandedPatterns =
+            buildList {
+                    add(clean)
+                    if (clean.contains("**/")) {
+                        // Treat leading/nested `**/` as zero-or-more directories so `**/*` and `**/*.py` match root
+                        // files.
+                        add(clean.replace("**/", ""))
+                    }
+                    if (clean == "**/*") {
+                        add("*")
+                        add("**")
+                    }
+                }
+                .distinct()
+        val matchers =
+            expandedPatterns.map { pat ->
+                val raw = if (caseSensitive) pat else pat.lowercase()
+                fs.getPathMatcher("glob:$raw")
             }
-        val fsMatcher = FileSystems.getDefault().getPathMatcher(syntax)
         return java.nio.file.PathMatcher { path ->
-            if (caseSensitive) {
-                fsMatcher.matches(path)
-            } else {
-                val lowerMatcher = FileSystems.getDefault().getPathMatcher("glob:${clean.lowercase()}")
-                lowerMatcher.matches(Path.of(path.toString().lowercase()))
-            }
+            val target = if (caseSensitive) path else Path.of(path.toString().lowercase())
+            matchers.any { it.matches(target) }
         }
     }
 }

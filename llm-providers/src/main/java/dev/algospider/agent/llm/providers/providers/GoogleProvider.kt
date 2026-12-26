@@ -236,11 +236,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
             }
 
-            val bodyStr = response.body?.string() ?: ""
+            val bodyStr = response.body.string()
             val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
 
             val candidates = bodyJson["candidates"]!!.jsonArray
-            val usage = bodyJson["usageMetadata"]!!.jsonObject
+            val usage = bodyJson["usageMetadata"]?.jsonObject
 
             val messageChunk =
                 MessageChunk(
@@ -426,7 +426,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                         params.model.modelId.contains(Regex("2\\.5.*pro", RegexOption.IGNORE_CASE))
 
                                     when (params.reasoningLevel) {
-                                        ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
+                                        ReasoningLevel.AUTO -> {
+                                            if (ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId)) {
+                                                put("thinkingLevel", "medium")
+                                            } else {
+                                                put("thinkingBudget", 8192)
+                                            }
+                                        }
 
                                         ReasoningLevel.OFF -> {
                                             if (ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId)) {

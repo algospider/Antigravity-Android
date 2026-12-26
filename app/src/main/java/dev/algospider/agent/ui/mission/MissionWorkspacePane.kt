@@ -1739,18 +1739,34 @@ private fun DynamicComposerBar(
                             }
                         }
 
+                        val thinkingEnabled = thinkingMode != AgentThinkingMode.OFF
                         Surface(
                             shape = RoundedCornerShape(7.dp),
-                            color = colors.sidebarElevated,
-                            border = BorderStroke(1.dp, colors.border),
+                            color = if (thinkingEnabled) colors.accentMuted else colors.sidebarElevated,
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (thinkingEnabled) colors.accent.copy(alpha = 0.55f) else colors.border,
+                                ),
                             onClick = onCycleThinking,
                         ) {
-                            Text(
-                                text = thinkingMode.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.secondaryForeground,
+                            Row(
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                            )
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Psychology,
+                                    contentDescription = "Thinking mode",
+                                    tint = if (thinkingEnabled) colors.accent else colors.mutedForeground,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = if (thinkingEnabled) "Think · ${thinkingMode.label}" else "Think · Off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (thinkingEnabled) colors.accent else colors.secondaryForeground,
+                                )
+                            }
                         }
 
                         Surface(

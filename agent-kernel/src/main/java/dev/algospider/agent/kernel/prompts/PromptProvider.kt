@@ -105,7 +105,7 @@ object PromptProvider {
             "- **Accuracy & Grounding**: Strictly cite only file paths, symbols, implemented behavior, and test/command outputs directly observed via tools in this turn. Never fabricate or extrapolate unprinted results."
         )
         appendLine(
-            "- **Context-Efficient Reads**: Batch `glob`, `grep_search`, `search_symbols`, and targeted `read_file(start_line, end_line)` calls in parallel rather than reading huge files serially."
+            "- **Context-Efficient Code Navigation**: Use `repo_map` for ranked architectural overview, `file_outline` before reading huge files, `find_references` before refactoring symbols, and `semantic_code_search` for multi-keyword concept lookup. Batch `glob`, `grep_search`, and targeted `read_file(start_line, end_line)` calls in parallel."
         )
         appendLine(
             "- **Surgical Edits & Complete Code**: Always read an existing file via `read_file` before editing. Prefer `replace` for targeted edits and `apply_patch` for atomic multi-file hunks. Write complete modular code with zero `TODO` stubs or omission comments (`// ...`)."
@@ -114,7 +114,7 @@ object PromptProvider {
             "- **Dependency & Convention Discipline**: Inspect project manifests and surrounding files before adding dependencies or introducing patterns."
         )
         appendLine(
-            "- **Verification Gate (Run After Final Edit)**: After your final edit, run builds, unit tests, and formatters/linters (`run_shell_command`), fix any failures, and for HTML/web/UI work open and verify the rendered app with `browser_open`, `browser_inspect`, `browser_eval`, and `browser_console_logs` (zero uncaught errors)."
+            "- **Verification Gate & Rollback Safety**: After your final edit, run `run_diagnostics` and builds/tests (`run_shell_command`), fix any failures, and for web/UI work verify with `browser_open`, `browser_inspect`, `browser_eval`, and `browser_console_logs`. Pre-edit checkpoints are captured automatically; use `checkpoint_save` / `checkpoint_list` / `checkpoint_restore` cleanly when experimenting."
         )
         appendLine(
             "- **Language Rule**: Match the user's conversation language in explanations while keeping tool arguments exact."
@@ -139,10 +139,10 @@ object PromptProvider {
 
             else ->
                 """
-                1. **Understand (Phase 0)**: Inspect instructions (`GEMINI.md`/`AGENTS.md`), relevant code, tests, and matching skills (`activate_skill`). Run read-only probes in parallel (`glob`, `grep_search`, `read_file`, or `dispatch_parallel_agents`).
+                1. **Understand (Phase 0)**: Inspect `GEMINI.md`/`AGENTS.md`, `repo_map`, `file_outline`, `find_references`, tests, and matching skills (`activate_skill`). Run read-only probes in parallel (`glob`, `semantic_code_search`, `grep_search`, `read_file`, or `dispatch_parallel_agents`).
                 2. **Plan & Track**: For multi-step tasks, initialize a concise checklist with `write_todos`, update `update_focus` at each phase shift, or call `enter_plan_mode` when large refactors warrant plan approval first.
-                3. **Execute Cleanly**: Implement modular, clean-room changes reusing existing helpers with explicit error/empty/loading handling and consistent style.
-                4. **Verify & Deliver**: Run real build/test/format checks AFTER your final edit (and `browser_open` -> `browser_inspect` + `browser_console_logs` for UI/web deliverables). Update remaining `write_todos` to `completed` and report only directly observed results.
+                3. **Execute Cleanly**: Implement modular, clean-room changes reusing existing helpers (use `checkpoint_save` / `checkpoint_restore` or `git_branch_checkout` for risky refactors) with explicit error/empty/loading handling and zero stubs.
+                4. **Verify & Deliver**: Run `run_diagnostics` and real build/test/format checks AFTER your final edit (and `browser_open` -> `browser_inspect` + `browser_console_logs` for UI/web deliverables). Update remaining `write_todos` to `completed` and report only directly observed results.
                 """
                     .trimIndent()
         }
@@ -163,7 +163,7 @@ object PromptProvider {
             "- **Memory Tiers**: Persist durable user preferences via `save_memory(fact, scope=\"global\")` and repository conventions cleanly inside `GEMINI.md` without duplicating facts across files."
         )
         appendLine(
-            "- **Archived History Recall**: If an earlier long output was compressed or masked, inspect it on demand using `read_earlier` or `read_file` on the reported output path."
+            "- **Archived History & Memory Recall**: Use `recall_memory(query)` to BM25-search persistent memory and current archived turns, `search_past_missions(query)` to search prior missions/sessions, or `read_earlier` for sequential archived turn inspection."
         )
         appendLine(
             "- **Interactive Clarification**: Use `ask_user` when blocked on genuine user preferences or multiple-choice decisions instead of making risky destructive assumptions."
@@ -178,12 +178,14 @@ object PromptProvider {
         activeTodosSummary: String = "",
         attachmentsSummary: String = "",
         resumedInterruptionNotice: String = "",
+        repoMapSummary: String = "",
     ): String {
         val metaLines = buildList {
             add("now: $timestampIso")
             if (activeTopicTitle.isNotBlank()) add("active_topic: $activeTopicTitle")
             if (resumedInterruptionNotice.isNotBlank()) add("recovery: $resumedInterruptionNotice")
             if (activeTodosSummary.isNotBlank()) add("todos:\n$activeTodosSummary")
+            if (repoMapSummary.isNotBlank()) add("repo_map:\n$repoMapSummary")
             if (attachmentsSummary.isNotBlank()) add("attachments:\n$attachmentsSummary")
         }
         return if (metaLines.isEmpty()) {

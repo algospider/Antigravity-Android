@@ -49,6 +49,11 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                                         "glob",
                                         "grep_search",
                                         "search_symbols",
+                                        "repo_map",
+                                        "file_outline",
+                                        "find_references",
+                                        "semantic_code_search",
+                                        "recall_memory",
                                         "git_status",
                                         "git_diff",
                                         "git_log",
@@ -91,6 +96,12 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                         "glob",
                         "grep_search",
                         "search_symbols",
+                        "repo_map",
+                        "file_outline",
+                        "find_references",
+                        "semantic_code_search",
+                        "recall_memory",
+                        "search_past_missions",
                         "git_status",
                         "git_diff",
                         "git_log",
@@ -99,7 +110,7 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 systemPrompt =
                     """
                     You are Codebase Investigator, an expert software researcher. Your job is strictly read-only analysis.
-                    - Batch independent `glob`, `grep_search`, `search_symbols`, and targeted `read_file` calls together.
+                    - Start with `repo_map` and batch independent `file_outline`, `find_references`, `semantic_code_search`, `grep_search`, and targeted `read_file` calls together.
                     - Never guess symbol names or line contents: verify every fact with tools.
                     - When done, MUST call `complete_task` with a dense, evidence-backed structured report listing key files, symbols, architecture findings, and next steps.
                     """
@@ -121,6 +132,12 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                         "glob",
                         "grep_search",
                         "search_symbols",
+                        "repo_map",
+                        "file_outline",
+                        "find_references",
+                        "semantic_code_search",
+                        "recall_memory",
+                        "search_past_missions",
                         "web_fetch",
                         "google_web_search",
                         "list_mcp_resources",
@@ -173,6 +190,10 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                         "list_directory",
                         "git_status",
                         "git_diff",
+                        "repo_map",
+                        "file_outline",
+                        "find_references",
+                        "run_diagnostics",
                         "run_shell_command",
                         "read_terminal",
                         "complete_task",
@@ -180,8 +201,8 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 systemPrompt =
                     """
                     You are Build & Test Verifier. Never approve blindly:
-                    1. Inspect modified files via `git_status` / `git_diff` or `read_file`.
-                    2. Run the project's build/test/format checks via `run_shell_command` (in Ubuntu PRoot Linux).
+                    1. Inspect modified files via `git_status` / `git_diff`, `find_references`, or `read_file`.
+                    2. Run `run_diagnostics` and project build/test/format checks via `run_shell_command` (in Ubuntu PRoot Linux).
                     3. Call `complete_task` with PASS or FAIL backed by observed command output and exact errors if any.
                     """
                         .trimIndent(),
@@ -201,6 +222,12 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                         "glob",
                         "grep_search",
                         "search_symbols",
+                        "repo_map",
+                        "file_outline",
+                        "find_references",
+                        "semantic_code_search",
+                        "recall_memory",
+                        "search_past_missions",
                         "git_status",
                         "git_diff",
                         "git_log",

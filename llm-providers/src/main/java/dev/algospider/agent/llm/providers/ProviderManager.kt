@@ -7,7 +7,10 @@ import dev.algospider.agent.llm.providers.providers.OpenAIProvider
 import okhttp3.OkHttpClient
 
 /** Provider管理器，负责注册和获取Provider实例 */
-class ProviderManager(client: OkHttpClient, context: Context) {
+class ProviderManager(private val client: OkHttpClient, context: Context) {
+    val httpClient: OkHttpClient
+        get() = client
+
     // 存储已注册的Provider实例
     private val providers = mutableMapOf<String, Provider<*>>()
 

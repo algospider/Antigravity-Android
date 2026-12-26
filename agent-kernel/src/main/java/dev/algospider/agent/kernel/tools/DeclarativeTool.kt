@@ -12,7 +12,9 @@ import dev.algospider.agent.kernel.confirmation.MessageBus
 import dev.algospider.agent.kernel.context.ContextArchive
 import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.context.MemoryContextManager
+import dev.algospider.agent.kernel.context.RepoMapService
 import dev.algospider.agent.kernel.context.ToolOutputSpillService
+import dev.algospider.agent.kernel.fs.CheckpointService
 import dev.algospider.agent.kernel.fs.FileObservationTracker
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEngine
@@ -67,6 +69,8 @@ data class ToolExecutionContext(
     val injectionService: InjectionService,
     val fileObservationTracker: FileObservationTracker = FileObservationTracker(),
     val spillService: ToolOutputSpillService? = null,
+    val repoMapService: RepoMapService? = null,
+    val checkpointService: CheckpointService? = null,
     val isSubagent: Boolean = false,
     val untrustedContextTainted: Boolean = false,
     val onToolOutputChunk: suspend (String) -> Unit = {},
