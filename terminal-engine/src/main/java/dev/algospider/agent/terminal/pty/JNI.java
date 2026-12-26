@@ -62,4 +62,10 @@ public final class JNI {
     /** Close a file descriptor through the close(2) system call. */
     public static native void close(int fileDescriptor);
 
+    /**
+     * Probes host Adreno KGSL + DMA heap availability and returns the GPU chip ID
+     * (with Turnip compatibility hints applied), or 0 when unavailable.
+     */
+    public static native long probeAdrenoGpuChip();
+
 }

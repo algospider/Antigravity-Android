@@ -73,6 +73,15 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val installer = RootfsInstaller(appContext, httpClient)
+    private val warmWorker by lazy {
+        ProotWarmWorker(
+            workerRootDir = File(TerminalPaths.tmpDir(appContext), "ag_worker"),
+            privateDir = appContext.filesDir?.parentFile,
+            processBuilderFactory = { workDir, guestCommandArgs ->
+                buildProotRsProcessBuilder(workDir, guestCommandArgs)
+            },
+        )
+    }
 
     private val sessions = linkedMapOf<String, TerminalSession>()
     private val backgroundProcesses = ConcurrentHashMap<String, Process>()
@@ -111,8 +120,15 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private val _screenRevision = MutableStateFlow(0)
     val screenRevision: StateFlow<Int> = _screenRevision.asStateFlow()
 
-    private val _backendSummary = MutableStateFlow(computeBackendSummary())
+    private val _backendSummary = MutableStateFlow(computeBackendSummary(allowBlockingProbe = false))
     val backendSummary: StateFlow<String> = _backendSummary.asStateFlow()
+
+    init {
+        scope.launch {
+            runCatching { installer.probeProotSupport() }
+            _backendSummary.value = computeBackendSummary(allowBlockingProbe = true)
+        }
+    }
 
     private val sessionClient =
         object : TerminalSessionClient {
@@ -452,6 +468,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         scope.launch {
             _sandboxStatus.value = SandboxStatus.NOT_INSTALLED
             _sandboxStatusMessage.value = "Cleaning previous Linux sandbox..."
+            warmWorker.invalidate()
             withContext(Dispatchers.Main) {
                 _tabs.value.filter { it.mode == ShellMode.UBUNTU_PROOT }.forEach { closeTab(it.id) }
             }
@@ -517,6 +534,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val tabTitle =
             when (preset) {
                 LinuxToolchainPreset.CORE_DEV -> "dev-tools"
+                LinuxToolchainPreset.GPU_COMPUTE -> "gpu-compute"
                 LinuxToolchainPreset.PYTHON_LIBRARIES -> "python-libs"
                 LinuxToolchainPreset.GO_RUST -> "go-rust"
             }
@@ -632,10 +650,40 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     ): ShellResult =
         withContext(Dispatchers.IO) {
             val resolvedWorkDir = workDir.also { if (!it.exists()) it.mkdirs() }
-            val pb = buildCommandProcessBuilder(resolvedWorkDir, command, preferUbuntu = preferUbuntu)
-
             appendTranscript("$ $command")
             val start = SystemClock.elapsedRealtime()
+
+            val wantsUbuntu = preferUbuntu ?: true
+            val canUseWarmWorker =
+                wantsUbuntu &&
+                    TerminalPaths.isSandboxReady(appContext) &&
+                    TerminalPaths.prootRsBinary(appContext) != null &&
+                    TerminalPaths.prootRsLoader(appContext) != null
+
+            if (canUseWarmWorker) {
+                val warmResult = coroutineScope {
+                    warmWorker.tryExecute(
+                        command = command,
+                        workDir = resolvedWorkDir,
+                        timeoutSeconds = timeoutSeconds,
+                        seccompFast = installer.isProotRsSeccompSupported(),
+                        gpuEnabled = installer.isProotRsSeccompSupported() && installer.isAdrenoGpuSupported(),
+                        storageAllowed = hasStorageAccess(),
+                        onOutputLine = onOutputLine,
+                        scope = this,
+                    )
+                }
+                if (warmResult != null) {
+                    if (warmResult.output.isNotEmpty()) appendTranscript(warmResult.output)
+                    if (warmResult.error.isNotEmpty()) appendTranscript(warmResult.error)
+                    recordUrlsFromText("${warmResult.output}\n${warmResult.error}")
+                    val elapsed = SystemClock.elapsedRealtime() - start
+                    if (warmResult.timedOut) appendTranscript("[timed out after ${elapsed}ms]")
+                    return@withContext warmResult
+                }
+            }
+
+            val pb = buildCommandProcessBuilder(resolvedWorkDir, command, preferUbuntu = preferUbuntu)
             val process = pb.start()
             val stdoutSb = StringBuilder()
             val stderrSb = StringBuilder()
@@ -727,11 +775,40 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         emulator.mColors.reset()
     }
 
-    private fun computeBackendSummary(): String {
+    fun isAdrenoGpuActive(): Boolean =
+        TerminalPaths.hasNativeProotRs(appContext) &&
+            installer.isProotRsSeccompSupported() &&
+            installer.isAdrenoGpuSupported()
+
+    fun adrenoChipHex(): String? {
+        val chip = installer.detectedGpuChipId()
+        return if (chip > 0L) "0x" + chip.toString(16) else null
+    }
+
+    private fun computeBackendSummary(allowBlockingProbe: Boolean = true): String {
         val cpuCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
         val ptyKind = if (JNI.isUsingRustBackend()) "rustix PTY" else "NDK PTY"
-        val prootKind = computeProotLabel()
-        return "$ptyKind · $prootKind · ${cpuCount}c"
+        val hasProotRs = TerminalPaths.hasNativeProotRs(appContext)
+        val prootKind =
+            if (!hasProotRs) {
+                "c-proot"
+            } else if (allowBlockingProbe) {
+                computeProotLabel()
+            } else {
+                "proot-rs"
+            }
+        val gpuTag =
+            if (
+                hasProotRs &&
+                    allowBlockingProbe &&
+                    installer.isProotRsSeccompSupported() &&
+                    installer.isAdrenoGpuSupported()
+            ) {
+                " · Adreno GPU"
+            } else {
+                ""
+            }
+        return "$ptyKind · $prootKind · ${cpuCount}c$gpuTag"
     }
 
     private fun computeProotLabel(): String =
@@ -796,7 +873,10 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         if (linuxShimsPrepared && File(sandbox, "usr/local/bin/pip").exists()) return
         runCatching {
             val home = TerminalPaths.homeDir(appContext)
-            listOf(".local/bin", ".npm-global/bin", ".cargo/bin", "go/bin").forEach { sub -> File(home, sub).mkdirs() }
+            listOf(".local/bin", ".npm-global/bin", ".cargo/bin", "go/bin", ".ccache").forEach { sub ->
+                File(home, sub).mkdirs()
+            }
+            listOf("dev/dri", "dev/dma_heap", "sys/dev/char").forEach { sub -> File(sandbox, sub).mkdirs() }
             val aptConfD = File(sandbox, "etc/apt/apt.conf.d").apply { mkdirs() }
             File(aptConfD, "99proot-sandbox").writeText("APT::Sandbox::User \"root\";\n")
             File(aptConfD, "99norecommends")
@@ -896,116 +976,164 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
     }
 
-    private fun buildProotGuestEnvPairs(workDir: File, localDir: File, seccompFast: Boolean = true): List<String> {
+    private fun buildProotGuestEnvPairs(
+        workDir: File,
+        localDir: File,
+        seccompFast: Boolean = true,
+        gpuEnabled: Boolean = false,
+    ): List<String> {
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
-        return listOf(
-            "HOME=/home",
-            "USER=root",
-            "LANG=C.UTF-8",
-            "LC_ALL=C.UTF-8",
-            "TERM=xterm-256color",
-            "COLORTERM=truecolor",
-            "DEBIAN_FRONTEND=noninteractive",
-            "APT_LISTCHANGES_FRONTEND=none",
-            "MAKEFLAGS=-j$cpuCores",
-            "CMAKE_BUILD_PARALLEL_LEVEL=$cpuCores",
-            "CARGO_BUILD_JOBS=$cpuCores",
-            "GOMAXPROCS=$cpuCores",
-            "NINJA_STATUS=[%f/%t] ",
-            "UV_THREADPOOL_SIZE=${if (seccompFast) 4 else 1}",
-            "PIP_BREAK_SYSTEM_PACKAGES=1",
-            "PIP_PREFER_BINARY=1",
-            "PIP_ROOT_USER_ACTION=ignore",
-            "PIP_DISABLE_PIP_VERSION_CHECK=1",
-            "PYTHONUNBUFFERED=1",
-            "PYTHONIOENCODING=UTF-8",
-            "NPM_CONFIG_PREFIX=/home/.npm-global",
-            "CARGO_HOME=/home/.cargo",
-            "RUSTUP_HOME=/home/.rustup",
-            "GOPATH=/home/go",
-            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
-            "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
-            "CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
-            "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig",
-            "PATH=/usr/local/sbin:/usr/local/bin:/home/.local/bin:/home/.npm-global/bin:/home/.cargo/bin:/home/go/bin:/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "LOCAL=${localDir.absolutePath}",
-            "WORKSPACE=${workDir.absolutePath}",
-            "WKDIR=${workDir.absolutePath}",
-        )
+        return buildList {
+            addAll(
+                listOf(
+                    "HOME=/home",
+                    "USER=root",
+                    "LANG=C.UTF-8",
+                    "LC_ALL=C.UTF-8",
+                    "TERM=xterm-256color",
+                    "COLORTERM=truecolor",
+                    "DEBIAN_FRONTEND=noninteractive",
+                    "APT_LISTCHANGES_FRONTEND=none",
+                    "MAKEFLAGS=-j$cpuCores",
+                    "CMAKE_BUILD_PARALLEL_LEVEL=$cpuCores",
+                    "CARGO_BUILD_JOBS=$cpuCores",
+                    "GOMAXPROCS=$cpuCores",
+                    "OMP_NUM_THREADS=$cpuCores",
+                    "OPENBLAS_NUM_THREADS=$cpuCores",
+                    "BLIS_NUM_THREADS=$cpuCores",
+                    "MKL_NUM_THREADS=$cpuCores",
+                    "RAYON_NUM_THREADS=$cpuCores",
+                    "TOKIO_WORKER_THREADS=$cpuCores",
+                    "MALLOC_ARENA_MAX=4",
+                    "NINJA_STATUS=[%f/%t] ",
+                    "UV_THREADPOOL_SIZE=${if (seccompFast) cpuCores else 1}",
+                    "CCACHE_DIR=/home/.ccache",
+                    "XDG_RUNTIME_DIR=/tmp",
+                    "PIP_BREAK_SYSTEM_PACKAGES=1",
+                    "PIP_PREFER_BINARY=1",
+                    "PIP_ROOT_USER_ACTION=ignore",
+                    "PIP_DISABLE_PIP_VERSION_CHECK=1",
+                    "PYTHONUNBUFFERED=1",
+                    "PYTHONIOENCODING=UTF-8",
+                    "NPM_CONFIG_PREFIX=/home/.npm-global",
+                    "CARGO_HOME=/home/.cargo",
+                    "RUSTUP_HOME=/home/.rustup",
+                    "GOPATH=/home/go",
+                    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+                    "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
+                    "CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
+                    "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig",
+                    "PATH=/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/home/.local/bin:/home/.npm-global/bin:/home/.cargo/bin:/home/go/bin:/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "LOCAL=${localDir.absolutePath}",
+                    "WORKSPACE=${workDir.absolutePath}",
+                    "WKDIR=${workDir.absolutePath}",
+                )
+            )
+            if (gpuEnabled) {
+                add("ANTIGRAVITY_GPU_ENABLED=true")
+                add("MESA_LOADER_DRIVER_OVERRIDE=zink")
+                add("GALLIUM_DRIVER=zink")
+                add("TU_DEBUG=noconform")
+            }
+        }
     }
 
-    private fun buildProotProcessBuilder(workDir: File, command: String): ProcessBuilder {
+    private fun buildProotRsProcessBuilder(workDir: File, guestCommandArgs: List<String>): ProcessBuilder? {
         installer.stageAssets()
         ensureLinuxToolchainShims()
         val localDir = TerminalPaths.localDir(appContext)
         val procStubs = TerminalPaths.procStubsDir(appContext)
         val sandbox = TerminalPaths.sandboxDir(appContext)
         val home = TerminalPaths.homeDir(appContext)
+        val shmDir = File(sandbox, "tmp").apply { mkdirs() }
+        val privateDir = appContext.filesDir?.parentFile
+        val prootRs = TerminalPaths.prootRsBinary(appContext) ?: return null
+        val prootLoader = TerminalPaths.prootRsLoader(appContext) ?: return null
+        val storageAllowed = hasStorageAccess()
+        val seccompFast = installer.isProotRsSeccompSupported()
+        val gpuChipId = if (seccompFast) installer.detectedGpuChipId() else 0L
+        val gpuEnabled = seccompFast && gpuChipId > 0L && File("/dev/kgsl-3d0").exists()
+        val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = seccompFast, gpuEnabled = gpuEnabled)
+
+        val args = mutableListOf(prootRs.absolutePath, "-r", sandbox.absolutePath)
+        listOf("/system", "/vendor", "/product", "/system_ext", "/odm", "/apex", "/dev", "/proc", "/sys").forEach { mnt
+            ->
+            val f = File(mnt)
+            if (f.exists()) args.add("--bind=${runCatching { f.canonicalPath }.getOrDefault(mnt)}")
+        }
+        if (gpuEnabled) {
+            args.add("--bind=/dev/kgsl-3d0:/dev/dri/renderD128")
+            if (File("/dev/dma_heap").exists()) {
+                args.add("--bind=/dev/dma_heap")
+            }
+        }
+        if (storageAllowed) {
+            if (File("/sdcard").exists()) {
+                args.add("--bind=/sdcard:/android")
+                args.add("--bind=/sdcard:/home/Android")
+            }
+            if (File("/storage").exists()) args.add("--bind=/storage:/storage")
+        }
+        if (privateDir != null && privateDir.exists()) {
+            args.add("--bind=${privateDir.absolutePath}:${privateDir.absolutePath}")
+        }
+        if (File("/proc/self/fd").exists()) {
+            args.add("--bind=/proc/self/fd:/dev/fd")
+        }
+        listOf(
+                "${workDir.absolutePath}:${workDir.absolutePath}",
+                "/dev/urandom:/dev/random",
+                "${home.absolutePath}:/home",
+                "${home.absolutePath}:/root",
+                "${shmDir.absolutePath}:/dev/shm",
+                "${TerminalPaths.selinuxEmptyDir(appContext).absolutePath}:/sys/fs/selinux",
+                "${File(procStubs, "cgroup").absolutePath}:/proc/1/cgroup",
+                "${File(procStubs, "loadavg").absolutePath}:/proc/loadavg",
+                "${File(procStubs, "stat").absolutePath}:/proc/stat",
+                "${File(procStubs, "uptime").absolutePath}:/proc/uptime",
+                "${File(procStubs, "version").absolutePath}:/proc/version",
+                "${File(procStubs, "vmstat").absolutePath}:/proc/vmstat",
+                "${File(procStubs, "cap_last_cap").absolutePath}:/proc/sys/kernel/cap_last_cap",
+                "${File(procStubs, "inotify_max_user_watches").absolutePath}:/proc/sys/fs/inotify/max_user_watches",
+                "${File(procStubs, "pci_devices").absolutePath}:/proc/bus/pci/devices",
+                "${File(procStubs, "fips_enabled").absolutePath}:/proc/sys/crypto/fips_enabled",
+            )
+            .forEach { mapping -> args.add("--bind=$mapping") }
+
+        args.addAll(listOf("-w", workDir.absolutePath, "/usr/bin/env", "-i"))
+        args.addAll(guestEnv)
+        args.addAll(guestCommandArgs)
+        return ProcessBuilder(args).apply {
+            directory(workDir)
+            val env = environment()
+            env["PROOT_LOADER"] = prootLoader.absolutePath
+            env["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(appContext).absolutePath
+            if (seccompFast) {
+                env.remove("PROOT_NO_SECCOMP")
+            } else {
+                env["PROOT_NO_SECCOMP"] = "1"
+            }
+            if (gpuEnabled && gpuChipId > 0L) {
+                env["PROOT_GPU_CHIP"] = gpuChipId.toString()
+            } else {
+                env.remove("PROOT_GPU_CHIP")
+            }
+        }
+    }
+
+    private fun buildProotProcessBuilder(workDir: File, command: String): ProcessBuilder {
+        buildProotRsProcessBuilder(workDir, listOf("/bin/bash", "--norc", "-c", command))?.let {
+            return it
+        }
+        installer.stageAssets()
+        ensureLinuxToolchainShims()
+        val localDir = TerminalPaths.localDir(appContext)
+        val sandbox = TerminalPaths.sandboxDir(appContext)
+        val home = TerminalPaths.homeDir(appContext)
         val l2sDir = File(sandbox, ".l2s").apply { mkdirs() }
         val shmDir = File(sandbox, "tmp").apply { mkdirs() }
         val privateDir = appContext.filesDir?.parentFile
-        val prootRs = TerminalPaths.prootRsBinary(appContext)
-        val prootLoader = TerminalPaths.prootRsLoader(appContext)
         val storageAllowed = hasStorageAccess()
-
-        if (prootRs != null && prootLoader != null) {
-            val seccompFast = installer.isProotRsSeccompSupported()
-            val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = seccompFast)
-            // Fast Rust proot-rs path (W^X safe from nativeLibraryDir, Seccomp BPF fast-path when supported)
-            val args = mutableListOf(prootRs.absolutePath, "-r", sandbox.absolutePath)
-            listOf("/system", "/vendor", "/product", "/system_ext", "/odm", "/apex", "/dev", "/proc", "/sys").forEach {
-                mnt ->
-                val f = File(mnt)
-                if (f.exists()) args.add("--bind=${runCatching { f.canonicalPath }.getOrDefault(mnt)}")
-            }
-            if (storageAllowed) {
-                if (File("/sdcard").exists()) {
-                    args.add("--bind=/sdcard:/android")
-                    args.add("--bind=/sdcard:/home/Android")
-                }
-                if (File("/storage").exists()) args.add("--bind=/storage:/storage")
-            }
-            if (privateDir != null && privateDir.exists()) {
-                args.add("--bind=${privateDir.absolutePath}:${privateDir.absolutePath}")
-            }
-            if (File("/proc/self/fd").exists()) {
-                args.add("--bind=/proc/self/fd:/dev/fd")
-            }
-            listOf(
-                    "${workDir.absolutePath}:${workDir.absolutePath}",
-                    "/dev/urandom:/dev/random",
-                    "${home.absolutePath}:/home",
-                    "${home.absolutePath}:/root",
-                    "${shmDir.absolutePath}:/dev/shm",
-                    "${TerminalPaths.selinuxEmptyDir(appContext).absolutePath}:/sys/fs/selinux",
-                    "${File(procStubs, "cgroup").absolutePath}:/proc/1/cgroup",
-                    "${File(procStubs, "loadavg").absolutePath}:/proc/loadavg",
-                    "${File(procStubs, "stat").absolutePath}:/proc/stat",
-                    "${File(procStubs, "uptime").absolutePath}:/proc/uptime",
-                    "${File(procStubs, "version").absolutePath}:/proc/version",
-                    "${File(procStubs, "vmstat").absolutePath}:/proc/vmstat",
-                    "${File(procStubs, "cap_last_cap").absolutePath}:/proc/sys/kernel/cap_last_cap",
-                    "${File(procStubs, "inotify_max_user_watches").absolutePath}:/proc/sys/fs/inotify/max_user_watches",
-                    "${File(procStubs, "pci_devices").absolutePath}:/proc/bus/pci/devices",
-                    "${File(procStubs, "fips_enabled").absolutePath}:/proc/sys/crypto/fips_enabled",
-                )
-                .forEach { mapping -> args.add("--bind=$mapping") }
-
-            args.addAll(listOf("-w", workDir.absolutePath, "/usr/bin/env", "-i"))
-            args.addAll(guestEnv)
-            args.addAll(listOf("/bin/bash", "--norc", "-c", command))
-            return ProcessBuilder(args).apply {
-                directory(workDir)
-                val env = environment()
-                env["PROOT_LOADER"] = prootLoader.absolutePath
-                env["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(appContext).absolutePath
-                if (seccompFast) {
-                    env.remove("PROOT_NO_SECCOMP")
-                } else {
-                    env["PROOT_NO_SECCOMP"] = "1"
-                }
-            }
-        }
 
         // Fallback C PRoot for non-arm64 emulators
         val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = false)
@@ -1104,7 +1232,15 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 add("TMPDIR=${tmpDir.absolutePath}")
                 add("PROOT_TMP_DIR=${tmpDir.absolutePath}")
                 val seccompFast = prootRs != null && prootLoader != null && installer.isProotRsSeccompSupported()
+                val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
+                val gpuChip = if (seccompFast) installer.detectedGpuChipId() else 0L
+                val gpuEnabled = seccompFast && gpuChip > 0L && File("/dev/kgsl-3d0").exists()
                 add("PROOT_RS_SECCOMP=$seccompFast")
+                add("UV_THREADPOOL_SIZE=${if (seccompFast) cpuCores else 1}")
+                add("ANTIGRAVITY_GPU_ENABLED=$gpuEnabled")
+                if (gpuEnabled && gpuChip > 0L) {
+                    add("ANTIGRAVITY_GPU_CHIP=$gpuChip")
+                }
                 if (!seccompFast) {
                     add("PROOT_NO_SECCOMP=1")
                     add("PROOT_ASSUME_NEW_SECCOMP=1")

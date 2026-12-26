@@ -433,6 +433,23 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                                 showOverflowMenu = false
                             },
                         )
+                        if (sandboxStatus == SandboxStatus.READY) {
+                            DropdownMenuItem(
+                                text = { Text("GPU & CPU Hardware Probe") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val cmd =
+                                        "echo \"CPU cores: \$(nproc)\"; " +
+                                            "lscpu 2>/dev/null | head -n 12 || cat /proc/cpuinfo | head -n 20; " +
+                                            "echo '--- DRI & DMA Heap ---'; " +
+                                            "ls -la /dev/dri /dev/dma_heap 2>/dev/null || true; " +
+                                            "echo '--- Vulkan / OpenCL ---'; " +
+                                            "(command -v vulkaninfo >/dev/null && vulkaninfo --summary) 2>/dev/null || " +
+                                            "echo 'Tip: open Tools -> GPU & Vulkan Compute to install vulkaninfo & Turnip/Zink drivers'"
+                                    runtime.runInInteractiveTab(cmd, title = "hw-probe", preferUbuntu = true)
+                                },
+                            )
+                        }
                         if (permissionSnap?.storageGranted == false) {
                             DropdownMenuItem(
                                 text = { Text("Grant /sdcard Storage Access") },

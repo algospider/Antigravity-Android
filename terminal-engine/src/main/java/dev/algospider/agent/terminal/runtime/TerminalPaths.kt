@@ -20,11 +20,21 @@ enum class SandboxStatus {
 enum class LinuxToolchainPreset(val label: String, val subtitle: String, val command: String) {
     CORE_DEV(
         label = "Core Dev Tools",
-        subtitle = "git, curl, python3/pip/venv, gcc/g++, make, ninja, cmake, node/npm, jq, rg, eatmydata",
+        subtitle = "git, curl, python3, gcc/g++, cmake, ninja, node/npm, ccache, jemalloc, pigz, eatmydata",
         command =
             "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl wget ca-certificates " +
-                "eatmydata pigz python3 python3-pip python3-venv python3-dev nodejs npm jq ripgrep sqlite3 unzip zip " +
-                "xz-utils tar build-essential pkg-config cmake ninja-build nano vim htop openssh-client sudo",
+                "eatmydata pigz zstd libjemalloc2 ccache python3 python3-pip python3-venv python3-dev nodejs npm " +
+                "jq ripgrep sqlite3 unzip zip xz-utils tar build-essential pkg-config cmake ninja-build " +
+                "nano vim htop lsof strace openssh-client sudo",
+    ),
+    GPU_COMPUTE(
+        label = "GPU & Vulkan Compute",
+        subtitle = "Turnip/Freedreno Vulkan, Zink OpenGL, OpenCL (Rusticl/PoCL), vulkaninfo, clinfo",
+        command =
+            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y vulkan-tools libvulkan1 " +
+                "mesa-vulkan-drivers mesa-utils clinfo ocl-icd-libopencl1 mesa-opencl-icd pocl-opencl-icd " +
+                "libegl1 libgl1 libjemalloc2 ccache && " +
+                "(vulkaninfo --summary 2>/dev/null || clinfo -l 2>/dev/null || true)",
     ),
     PYTHON_LIBRARIES(
         label = "Python Libs",

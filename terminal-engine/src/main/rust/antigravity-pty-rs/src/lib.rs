@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 
 use jni::objects::{JClass, JIntArray, JObjectArray, JString};
-use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use rustix::fs::OFlags;
 use rustix::io::{fcntl_setfd, FdFlags};
@@ -362,6 +362,79 @@ pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_close(
     }
 }
 
+/// Normalizes a raw KGSL `chip_id` into a positive value for Adreno 6xx+ GPUs (or 0 if unsupported),
+/// applying Mesa Turnip compatibility hints (e.g. Adreno 740 v1 -> 0x43050b00).
+pub fn normalize_adreno_chip_id(raw_chip_id: u32) -> i64 {
+    const ADRENO_740_V1: u32 = 0x4305_0a01;
+    const ADRENO_740_HINT: u32 = 0x4305_0b00;
+    if raw_chip_id == 0 || (raw_chip_id >> 24) < 6 {
+        return 0;
+    }
+    if raw_chip_id == ADRENO_740_V1 {
+        ADRENO_740_HINT as i64
+    } else {
+        raw_chip_id as i64
+    }
+}
+
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+fn probe_adreno_gpu_chip_inner() -> i64 {
+    use std::fs::OpenOptions;
+
+    const KGSL_DEVICE: &str = "/dev/kgsl-3d0";
+    const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 = 0xc018_0902;
+    const KGSL_PROP_DEVICE_INFO: u32 = 1;
+
+    #[repr(C)]
+    struct KgslDeviceGetProperty {
+        prop_type: u32,
+        _pad: u32,
+        value: u64,
+        sizebytes: u64,
+    }
+
+    let Ok(kgsl) = OpenOptions::new().read(true).write(true).open(KGSL_DEVICE) else {
+        return 0;
+    };
+    let has_mem_heap = std::fs::File::open("/dev/dma_heap/system").is_ok()
+        || std::fs::File::open("/dev/ion").is_ok();
+    if !has_mem_heap {
+        return 0;
+    }
+
+    let mut about = [0u32; 10];
+    let mut prop = KgslDeviceGetProperty {
+        prop_type: KGSL_PROP_DEVICE_INFO,
+        _pad: 0,
+        value: about.as_mut_ptr() as u64,
+        sizebytes: std::mem::size_of_val(&about) as u64,
+    };
+    let rc = unsafe {
+        libc::ioctl(
+            kgsl.as_raw_fd(),
+            IOCTL_KGSL_DEVICE_GETPROPERTY as _,
+            &mut prop as *mut KgslDeviceGetProperty,
+        )
+    };
+    if rc != 0 {
+        return 0;
+    }
+    normalize_adreno_chip_id(about[1])
+}
+
+#[cfg(not(all(target_os = "android", target_pointer_width = "64")))]
+fn probe_adreno_gpu_chip_inner() -> i64 {
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_algospider_agent_terminal_pty_JNI_probeAdrenoGpuChip(
+    _env: JNIEnv,
+    _clazz: JClass,
+) -> jlong {
+    probe_adreno_gpu_chip_inner() as jlong
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +453,14 @@ mod tests {
             .open(pts.to_string_lossy().as_ref())
             .expect("open slave pts");
         configure_master_pty(&master, 40, 120, 12, 24).expect("configure_master_pty");
+    }
+
+    #[test]
+    fn normalize_adreno_chip_id_filters_and_applies_quirks() {
+        assert_eq!(normalize_adreno_chip_id(0), 0);
+        assert_eq!(normalize_adreno_chip_id(0x0503_0000), 0);
+        assert_eq!(normalize_adreno_chip_id(0x0603_0001), 0x0603_0001);
+        assert_eq!(normalize_adreno_chip_id(0x4305_0a01), 0x4305_0b00);
+        assert_eq!(normalize_adreno_chip_id(0x4405_0000), 0x4405_0000);
     }
 }

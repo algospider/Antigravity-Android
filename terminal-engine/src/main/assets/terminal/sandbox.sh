@@ -16,19 +16,29 @@ fi
 
 if [ -n "${PROOT_RS_BIN:-}" ] && [ -x "${PROOT_RS_BIN}" ] && [ -n "${PROOT_LOADER:-}" ] && [ -f "${PROOT_LOADER}" ]; then
     # ---- Rust proot-rs mode (localdesktop/proot-rs CLI syntax: -r, --bind=, -w) ----
+    _HOST_CORES=$(nproc 2>/dev/null || echo 8)
     if [ "${PROOT_RS_SECCOMP:-true}" = "true" ]; then
         unset PROOT_NO_SECCOMP
-        export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-4}"
+        export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-$_HOST_CORES}"
     else
         export PROOT_NO_SECCOMP=1
         export UV_THREADPOOL_SIZE=1
     fi
+    unset _HOST_CORES
     set -- "-r" "$LOCAL/sandbox"
     for system_mnt in /system /vendor /product /system_ext /odm /apex /dev /proc /sys; do
         if [ -e "$system_mnt" ]; then
             set -- "$@" "--bind=$(realpath "$system_mnt" 2>/dev/null || printf '%s' "$system_mnt")"
         fi
     done
+    if [ "${ANTIGRAVITY_GPU_ENABLED:-false}" = "true" ] && [ "${PROOT_RS_SECCOMP:-true}" = "true" ] && [ -e /dev/kgsl-3d0 ]; then
+        mkdir -p "$LOCAL/sandbox/dev/dri" "$LOCAL/sandbox/sys/dev/char" 2>/dev/null || true
+        set -- "$@" "--bind=/dev/kgsl-3d0:/dev/dri/renderD128"
+        [ -d /dev/dma_heap ] && set -- "$@" "--bind=/dev/dma_heap"
+        if [ -n "${ANTIGRAVITY_GPU_CHIP:-}" ]; then
+            export PROOT_GPU_CHIP="$ANTIGRAVITY_GPU_CHIP"
+        fi
+    fi
     if [ "${HAS_STORAGE_ACCESS:-false}" = "true" ]; then
         [ -d /sdcard ] && set -- "$@" "--bind=/sdcard:/android"
         [ -d /sdcard ] && set -- "$@" "--bind=/sdcard:/home/Android"

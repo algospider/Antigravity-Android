@@ -1,6 +1,7 @@
 package dev.algospider.agent.terminal.runtime
 
 import android.content.Context
+import dev.algospider.agent.terminal.pty.JNI
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -15,11 +16,14 @@ data class ProotProbeResult(
     val backend: String,
     val detail: String,
     val seccompEnabled: Boolean = false,
+    val gpuEnabled: Boolean = false,
+    val gpuChipId: Long = 0L,
 )
 
 class RootfsInstaller(private val context: Context, private val httpClient: OkHttpClient) {
 
     @Volatile private var cachedSeccompSupported: Boolean? = null
+    @Volatile private var cachedGpuChipId: Long? = null
 
     fun isProotRsSeccompSupported(): Boolean {
         cachedSeccompSupported?.let {
@@ -27,6 +31,16 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
         }
         val result = probeProotSupport()
         return result.seccompEnabled
+    }
+
+    fun isAdrenoGpuSupported(): Boolean = detectedGpuChipId() > 0L
+
+    fun detectedGpuChipId(): Long {
+        cachedGpuChipId?.let {
+            return it
+        }
+        val result = probeProotSupport()
+        return if (result.gpuEnabled) result.gpuChipId else 0L
     }
 
     fun stageAssets(): File {
@@ -98,28 +112,35 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                 }
             }
             if (probeBin.exists()) {
-                val runProbe = { disableSeccomp: Boolean ->
+                File(probeDir, "dev/dri").mkdirs()
+                File(probeDir, "dev/dma_heap").mkdirs()
+                File(probeDir, "sys/dev/char").mkdirs()
+                val runProbe = { disableSeccomp: Boolean, bindGpu: Boolean, gpuChipId: Long ->
                     runCatching {
+                            val args = mutableListOf(prootRs.absolutePath, "-r", probeDir.absolutePath)
+                            if (bindGpu) {
+                                args.add("--bind=/dev/kgsl-3d0:/dev/dri/renderD128")
+                                if (File("/dev/dma_heap").exists()) {
+                                    args.add("--bind=/dev/dma_heap")
+                                }
+                            }
+                            args.addAll(listOf("-w", "/", "/ld-linux-aarch64.so.1", "--help"))
                             val pb =
-                                ProcessBuilder(
-                                        prootRs.absolutePath,
-                                        "-r",
-                                        probeDir.absolutePath,
-                                        "-w",
-                                        "/",
-                                        "/ld-linux-aarch64.so.1",
-                                        "--help",
-                                    )
-                                    .apply {
-                                        redirectErrorStream(true)
-                                        environment()["PROOT_LOADER"] = loader.absolutePath
-                                        environment()["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(context).absolutePath
-                                        if (disableSeccomp) {
-                                            environment()["PROOT_NO_SECCOMP"] = "1"
-                                        } else {
-                                            environment().remove("PROOT_NO_SECCOMP")
-                                        }
+                                ProcessBuilder(args).apply {
+                                    redirectErrorStream(true)
+                                    environment()["PROOT_LOADER"] = loader.absolutePath
+                                    environment()["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(context).absolutePath
+                                    if (disableSeccomp) {
+                                        environment()["PROOT_NO_SECCOMP"] = "1"
+                                    } else {
+                                        environment().remove("PROOT_NO_SECCOMP")
                                     }
+                                    if (bindGpu && gpuChipId > 0L) {
+                                        environment()["PROOT_GPU_CHIP"] = gpuChipId.toString()
+                                    } else {
+                                        environment().remove("PROOT_GPU_CHIP")
+                                    }
+                                }
                             val p = pb.start()
                             val ok = p.waitFor(8, TimeUnit.SECONDS)
                             if (!ok) p.destroyForcibly()
@@ -128,10 +149,15 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                             ProotProbeResult(
                                 supported = code == 0 || out.contains("Usage: ld.so"),
                                 backend =
-                                    if (disableSeccomp) "proot-rs (${prootRs.name})"
-                                    else "proot-rs seccomp (${prootRs.name})",
+                                    when {
+                                        disableSeccomp -> "proot-rs (${prootRs.name})"
+                                        bindGpu -> "proot-rs seccomp + Adreno GPU"
+                                        else -> "proot-rs seccomp (${prootRs.name})"
+                                    },
                                 detail = "exit=$code ${out.lineSequence().firstOrNull().orEmpty()}",
                                 seccompEnabled = !disableSeccomp,
+                                gpuEnabled = bindGpu && !disableSeccomp && (code == 0 || out.contains("Usage: ld.so")),
+                                gpuChipId = if (bindGpu && !disableSeccomp) gpuChipId else 0L,
                             )
                         }
                         .getOrElse { err ->
@@ -140,15 +166,27 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                                 backend = "proot-rs",
                                 detail = err.message ?: "probe failed",
                                 seccompEnabled = false,
+                                gpuEnabled = false,
+                                gpuChipId = 0L,
                             )
                         }
                 }
-                val seccompRes = runProbe(false)
+                val seccompRes = runProbe(false, false, 0L)
                 if (seccompRes.supported) {
                     cachedSeccompSupported = true
+                    val chipId = runCatching { JNI.probeAdrenoGpuChip() }.getOrDefault(0L)
+                    if (chipId > 0L && File("/dev/kgsl-3d0").exists()) {
+                        val gpuRes = runProbe(false, true, chipId)
+                        if (gpuRes.supported) {
+                            cachedGpuChipId = chipId
+                            return gpuRes
+                        }
+                    }
+                    cachedGpuChipId = 0L
                     return seccompRes
                 }
-                val legacyModeRes = runProbe(true)
+                cachedGpuChipId = 0L
+                val legacyModeRes = runProbe(true, false, 0L)
                 if (legacyModeRes.supported) {
                     cachedSeccompSupported = false
                     return legacyModeRes

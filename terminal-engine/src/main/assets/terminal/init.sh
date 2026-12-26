@@ -14,16 +14,30 @@ export PROOT_F2FS_WORKAROUND=1
 export PROOT_L2S_DIR="${LOCAL:-/data/local/tmp}/sandbox/.l2s"
 mkdir -p "$PROOT_L2S_DIR" 2>/dev/null || true
 
-# Desktop-class multi-core CPU & interactive shell defaults
+# Desktop-class multi-core CPU, GPU passthrough, & interactive shell defaults
 _CPU_CORES=$(nproc 2>/dev/null || echo 4)
 export MAKEFLAGS="${MAKEFLAGS:--j$_CPU_CORES}"
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$_CPU_CORES}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$_CPU_CORES}"
 export GOMAXPROCS="${GOMAXPROCS:-$_CPU_CORES}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$_CPU_CORES}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$_CPU_CORES}"
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$_CPU_CORES}"
+export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-$_CPU_CORES}"
+export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-$_CPU_CORES}"
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+export CCACHE_DIR="${CCACHE_DIR:-/home/.ccache}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 export NINJA_STATUS="${NINJA_STATUS:-[%f/%t] }"
 export HISTSIZE=10000
 export HISTFILESIZE=20000
 export HISTCONTROL=ignoreboth:erasedups
+mkdir -p "$CCACHE_DIR" 2>/dev/null || true
+if [ "${ANTIGRAVITY_GPU_ENABLED:-false}" = "true" ]; then
+    export MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"
+    export GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"
+    export TU_DEBUG="${TU_DEBUG:-noconform}"
+fi
 unset _CPU_CORES
 
 # Full Linux, Python, Node, Go, Rust, and TLS defaults inside PRoot Ubuntu
@@ -50,7 +64,7 @@ mkdir -p /home/.local/bin /home/.npm-global/bin /home/.cargo/bin /home/go/bin 2>
 # shims installed below take effect everywhere. Host Android directories are dropped.
 export SHELL="bash"
 _LOCAL_BIN="${LOCAL:-/data/local/tmp}/bin"
-export PATH="/usr/local/sbin:/usr/local/bin:/home/.local/bin:/home/.npm-global/bin:/home/.cargo/bin:/home/go/bin:/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:$_LOCAL_BIN"
+export PATH="/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/home/.local/bin:/home/.npm-global/bin:/home/.cargo/bin:/home/go/bin:/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:$_LOCAL_BIN"
 unset _LOCAL_BIN
 export PS1="\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\] \\$ "
 

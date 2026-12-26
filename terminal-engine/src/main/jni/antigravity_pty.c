@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,4 +251,40 @@ JNIEXPORT jstring JNICALL Java_dev_algospider_agent_terminal_pty_JNI_getPtsName(
 JNIEXPORT void JNICALL Java_dev_algospider_agent_terminal_pty_JNI_close(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz), jint fileDescriptor)
 {
     if (fileDescriptor >= 0) close(fileDescriptor);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_algospider_agent_terminal_pty_JNI_probeAdrenoGpuChip(JNIEnv* TERMUX_UNUSED(env), jclass TERMUX_UNUSED(clazz))
+{
+#if defined(__ANDROID__) && defined(__LP64__)
+    int kgsl = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+    if (kgsl < 0) return 0;
+
+    int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heap < 0) heap = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    if (heap < 0) {
+        close(kgsl);
+        return 0;
+    }
+    close(heap);
+
+    uint32_t about[10];
+    memset(about, 0, sizeof(about));
+    struct {
+        uint32_t type;
+        uint32_t pad;
+        uint64_t value;
+        uint64_t sizebytes;
+    } prop = { 1u, 0u, (uint64_t) (uintptr_t) about, (uint64_t) sizeof(about) };
+
+    int rc = ioctl(kgsl, (int) 0xc0180902u, &prop);
+    close(kgsl);
+    if (rc != 0) return 0;
+
+    uint32_t chip_id = about[1];
+    if (chip_id == 0u || (chip_id >> 24) < 6u) return 0;
+    if (chip_id == 0x43050a01u) return (jlong) 0x43050b00u;
+    return (jlong) chip_id;
+#else
+    return 0;
+#endif
 }

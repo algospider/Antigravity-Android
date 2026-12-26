@@ -17,6 +17,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.view.ActionMode;
+import android.view.Choreographer;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -78,6 +79,16 @@ public final class TerminalView extends View {
     private int mMouseScrollStartX = -1, mMouseScrollStartY = -1;
     /** Keep track of the time when a touch event leading to sending mouse scroll events started. */
     private long mMouseStartDownTime = -1;
+
+    private boolean mFramePending = false;
+    private boolean mPendingSkipScrolling = false;
+    private final Choreographer.FrameCallback mFrameCallback =
+            frameTimeNanos -> {
+                mFramePending = false;
+                boolean skip = mPendingSkipScrolling;
+                mPendingSkipScrolling = false;
+                applyScreenUpdateNow(skip);
+            };
 
     final Scroller mScroller;
 
@@ -476,6 +487,23 @@ public final class TerminalView extends View {
     }
 
     public void onScreenUpdated(boolean skipScrolling) {
+        if (mEmulator == null) return;
+        if (!isAttachedToWindow()) {
+            applyScreenUpdateNow(skipScrolling);
+            return;
+        }
+        // Coalesce burst PTY reads to display VSync (up to 120Hz) so rapid streaming never
+        // triggers redundant invalidate() or full-screen accessibility text rebuilds mid-frame.
+        if (!mFramePending) {
+            mFramePending = true;
+            mPendingSkipScrolling = skipScrolling;
+            Choreographer.getInstance().postFrameCallback(mFrameCallback);
+        } else if (!skipScrolling) {
+            mPendingSkipScrolling = false;
+        }
+    }
+
+    private void applyScreenUpdateNow(boolean skipScrolling) {
         if (mEmulator == null) return;
 
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
@@ -1481,6 +1509,12 @@ public final class TerminalView extends View {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+
+        if (mFramePending) {
+            Choreographer.getInstance().removeFrameCallback(mFrameCallback);
+            mFramePending = false;
+            mPendingSkipScrolling = false;
+        }
 
         if (mTextSelectionCursorController != null) {
             // Might solve the following exception
