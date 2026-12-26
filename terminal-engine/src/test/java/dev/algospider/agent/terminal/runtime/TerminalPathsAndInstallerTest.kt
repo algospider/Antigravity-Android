@@ -100,5 +100,22 @@ class TerminalPathsAndInstallerTest {
         assertThat(script).contains(WarmWorkerProtocol.READY_MARKER)
         assertThat(script).contains("kill_tree")
         assertThat(script).contains("/tmp/o'\"'\"'hare/worker")
+
+        val okDiag =
+            ShellDiagnosticEntry(
+                id = "1",
+                timestampMs = 1L,
+                runtimePath = "warm-proot-rs",
+                workDir = "/ws",
+                command = "echo ok",
+                exitCode = 0,
+                timedOut = false,
+                durationMs = 12L,
+                errorSummary = "",
+                outputPreview = "ok",
+            )
+        val failDiag = okDiag.copy(id = "2", exitCode = 127, errorSummary = "cmd not found")
+        assertThat(okDiag.failed).isFalse()
+        assertThat(failDiag.failed).isTrue()
     }
 }

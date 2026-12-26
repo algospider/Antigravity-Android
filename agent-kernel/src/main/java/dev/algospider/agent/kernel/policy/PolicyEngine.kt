@@ -137,7 +137,8 @@ class PolicyEngine(
         if (matchingRule != null) {
             val guardedDecision =
                 if (
-                    matchingRule.decision == PolicyDecision.ALLOW &&
+                    currentMode != ApprovalMode.YOLO &&
+                        matchingRule.decision == PolicyDecision.ALLOW &&
                         shellAnalysis != null &&
                         shellAnalysis.riskTier == ShellCommandAnalyzer.RiskTier.CRITICAL
                 ) {
@@ -174,7 +175,8 @@ class PolicyEngine(
         // 6. Subagent default handling: untrusted or write escalation asks parent rather than silent YOLO bypass unless
         // YOLO active.
         if (
-            request.untrustedContextTainted &&
+            currentMode != ApprovalMode.YOLO &&
+                request.untrustedContextTainted &&
                 request.kind == ToolKind.EDIT &&
                 request.filePaths.any { isSensitiveBuildOrConfigPath(it) }
         ) {
@@ -188,13 +190,8 @@ class PolicyEngine(
         return when (currentMode) {
             ApprovalMode.YOLO ->
                 PolicyEvaluationResult(
-                    decision =
-                        if (request.toolName == "ask_user" || request.toolName == "exit_plan_mode") {
-                            PolicyDecision.ASK_USER
-                        } else {
-                            PolicyDecision.ALLOW
-                        },
-                    reason = "Auto-approved by YOLO mode",
+                    decision = PolicyDecision.ALLOW,
+                    reason = "Auto-approved by Autonomous / YOLO mode",
                     riskTier = shellAnalysis?.riskTier,
                 )
 

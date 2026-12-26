@@ -266,13 +266,14 @@ fun MissionControlPane(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val runningTotal = remember(missions) { missions.count { it.isRunning } }
             MissionFilter.entries.forEach { f ->
                 val selected = filter == f
                 val countLabel =
-                    if (f == MissionFilter.NEEDS_YOU && needsYouGates.isNotEmpty()) {
-                        " ${needsYouGates.size}"
-                    } else {
-                        ""
+                    when {
+                        f == MissionFilter.NEEDS_YOU && needsYouGates.isNotEmpty() -> " ${needsYouGates.size}"
+                        f == MissionFilter.RUNNING && runningTotal > 0 -> " $runningTotal"
+                        else -> ""
                     }
                 Surface(
                     shape = RoundedCornerShape(999.dp),

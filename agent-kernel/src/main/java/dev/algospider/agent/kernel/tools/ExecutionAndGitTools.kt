@@ -36,7 +36,7 @@ class ShellTool : DeclarativeTool {
             )
             boolProp("is_background", "Set true to start a long-running background server or watcher.")
             intProp("delay_ms", "Optional wait after starting a background process.")
-            intProp("timeout_seconds", "Optional timeout for foreground command (default 90s, max 900s).")
+            intProp("timeout_seconds", "Optional timeout for foreground command (default 240s, max 900s).")
         }
 
     override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
@@ -52,7 +52,7 @@ class ShellTool : DeclarativeTool {
             }
         val isBg = args.boolVal("is_background") ?: false
         val delayMs = (args.intVal("delay_ms") ?: 250).toLong().coerceIn(50L, 5_000L)
-        val timeoutSec = (args.intVal("timeout_seconds") ?: 90).toLong().coerceIn(5L, 900L)
+        val timeoutSec = (args.intVal("timeout_seconds") ?: 240).toLong().coerceIn(5L, 900L)
         val waitPrev = args.boolVal("wait_for_previous") ?: false
         val analysis = ShellCommandAnalyzer.analyze(rawCommand)
 

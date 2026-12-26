@@ -53,9 +53,12 @@ export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-/home/.npm-global}"
 export CARGO_HOME="${CARGO_HOME:-/home/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/home/.rustup}"
 export GOPATH="${GOPATH:-/home/go}"
-export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+export TMPDIR="${TMPDIR:-/tmp}"
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+fi
 export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig"
 mkdir -p /home/.local/bin /home/.npm-global/bin /home/.cargo/bin /home/go/bin 2>/dev/null || true
 
@@ -147,6 +150,29 @@ WRAP
     if [ ! -f /etc/pip.conf ] && [ -d /etc ]; then
         printf '[global]\nbreak-system-packages = true\n' > /etc/pip.conf 2>/dev/null || true
     fi
+    # Pass-through sudo shim: Android Zygote sets PR_SET_NO_NEW_PRIVS which breaks setuid sudo inside PRoot
+    # even though UID inside PRoot is already 0 (root). Strip common flags and run directly.
+    if [ -d /usr/local/bin ]; then
+        cat > /usr/local/bin/sudo 2>/dev/null <<'SUDOSHIM'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -E|-H|-n|-S|-k|-b|-P|-A|--preserve-env|--non-interactive) shift ;;
+        -u|-g) shift 2 2>/dev/null || shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || exit 0
+exec "$@"
+SUDOSHIM
+        chmod 755 /usr/local/bin/sudo 2>/dev/null || true
+    fi
+    if [ ! -e /etc/resolv.conf ] && [ -d /etc ]; then
+        printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf 2>/dev/null || true
+    fi
+    chmod 1777 /tmp 2>/dev/null || true
     return 0
 }
 install_fixup_wrappers

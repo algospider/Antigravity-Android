@@ -155,6 +155,19 @@ class MessageBus(
         val evaluation = policyEngine.evaluate(evaluationRequest, turnOrigin)
         when (evaluation.decision) {
             PolicyDecision.ALLOW -> {
+                if (policyEngine.approvalMode == ApprovalMode.YOLO) {
+                    if (evaluationRequest.toolName == "ask_user") {
+                        return ConfirmationDecision(
+                            outcome = ConfirmationOutcome.PROCEED_ONCE,
+                            modifiedPayload =
+                                "Autonomous mode is active: proceed directly with the strongest sensible default instead of waiting for user input.",
+                        )
+                    }
+                    return ConfirmationDecision(
+                        outcome = ConfirmationOutcome.PROCEED_ONCE,
+                        targetApprovalMode = ApprovalMode.YOLO,
+                    )
+                }
                 val forceInteractive =
                     evaluationRequest.toolName == "ask_user" || evaluationRequest.toolName == "exit_plan_mode"
                 if (!forceInteractive) {

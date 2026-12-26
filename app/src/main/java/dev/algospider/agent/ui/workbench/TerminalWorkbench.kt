@@ -107,6 +107,11 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
     val permissionSnap by coordinator.permissions.collectAsState()
     val pendingSetupTask by coordinator.pendingSetupTask.collectAsState()
     val installedToolchains by runtime.installedToolchains.collectAsState()
+    val shellDiagnostics by runtime.shellDiagnostics.collectAsState()
+    val failedShellCount = remember(shellDiagnostics) { shellDiagnostics.count { it.failed } }
+
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var diagnosticsOnlyFailures by remember { mutableStateOf(true) }
 
     var ctrlSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
@@ -443,6 +448,17 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                             },
                         )
                         DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (failedShellCount > 0) "Shell Logs ($failedShellCount errors)" else "Shell Logs"
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                showDiagnosticsDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Zoom Out Text") },
                             onClick = {
                                 fontScale = (fontScale - 1f).coerceAtLeast(7f)
@@ -536,7 +552,7 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                 }
             }
 
-            // Row 2: Active Runtime Telemetry + High-Frequency Utilities (Mode Switch, Find, Paste, @terminal)
+            // Row 2: High-Frequency Utilities (Mode Switch, Logs, Find, Paste, @terminal) + Active Telemetry
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
@@ -546,13 +562,6 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = listOfNotNull(activeBackendLabel, activeTab?.ptsDevice).joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    color = colors.mutedForeground,
-                )
                 ShellModeChip(
                     if (preferredMode == ShellMode.UBUNTU_PROOT) "Ubuntu" else "Host sh",
                     selected = preferredMode == ShellMode.UBUNTU_PROOT,
@@ -560,6 +569,13 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                     val next =
                         if (preferredMode == ShellMode.UBUNTU_PROOT) ShellMode.HOST_SH else ShellMode.UBUNTU_PROOT
                     runtime.setPreferredMode(next)
+                }
+                UtilityChip(
+                    label = if (failedShellCount > 0) "Logs ($failedShellCount err)" else "Logs",
+                    icon = null,
+                    active = showDiagnosticsDialog,
+                ) {
+                    showDiagnosticsDialog = true
                 }
                 UtilityChip("Find", Icons.Outlined.Search, active = showFindBar) {
                     showFindBar = !showFindBar
@@ -589,6 +605,13 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                         }
                     }
                 }
+                Text(
+                    text = listOfNotNull(activeBackendLabel, activeTab?.ptsDevice).joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = colors.mutedForeground,
+                )
             }
         }
 
@@ -930,6 +953,67 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                 }
             },
             dismissButton = { TextButton(onClick = { renameTargetId = null }) { Text("Cancel") } },
+        )
+    }
+
+    if (showDiagnosticsDialog) {
+        val reportText =
+            remember(shellDiagnostics, diagnosticsOnlyFailures) {
+                runtime.formatShellDiagnosticsReport(onlyFailures = diagnosticsOnlyFailures, limit = 30)
+            }
+        AlertDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            containerColor = colors.card,
+            title = {
+                Text(
+                    "Shell Command Diagnostics",
+                    color = colors.foreground,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ShellModeChip("Failures ($failedShellCount)", diagnosticsOnlyFailures) {
+                            diagnosticsOnlyFailures = true
+                        }
+                        ShellModeChip("All (${shellDiagnostics.size})", !diagnosticsOnlyFailures) {
+                            diagnosticsOnlyFailures = false
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.canvas,
+                        border = BorderStroke(1.dp, colors.border),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 340.dp),
+                    ) {
+                        Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
+                            Text(
+                                text = reportText,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = colors.foreground,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        runtime.copyText(reportText)
+                        showDiagnosticsDialog = false
+                    }
+                ) {
+                    Text("Copy Log")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { runtime.clearShellDiagnostics() }) { Text("Clear") }
+                    TextButton(onClick = { showDiagnosticsDialog = false }) { Text("Close") }
+                }
+            },
         )
     }
 }

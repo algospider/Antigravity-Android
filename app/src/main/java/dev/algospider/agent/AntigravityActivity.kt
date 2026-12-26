@@ -202,6 +202,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
     val activeWorkspace by coordinator.workspaceStore.activeWorkspace.collectAsState()
     val missions by coordinator.missions.collectAsState()
     val activeMission by coordinator.activeMission.collectAsState()
+    val runningMissionsCount = remember(missions) { missions.count { it.isRunning } }
     val activeMissionId by coordinator.activeMissionId.collectAsState()
     val needsYouGates by coordinator.needsYouGates.collectAsState()
     val activeDestination by coordinator.activeDestination.collectAsState()
@@ -298,6 +299,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                     missionTitle = activeMission?.title ?: "Antigravity Mission",
                     missionStatus = activeMission?.statusLabel ?: "Idle",
                     isRunning = activeMission?.isRunning == true,
+                    runningMissionsCount = runningMissionsCount,
                     needsYouCount = needsYouGates.size,
                     terminalTabCount = terminalTabs.size,
                     artifactCount = activeMission?.artifacts?.size ?: 0,

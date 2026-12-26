@@ -128,12 +128,15 @@ class DynamicAgentKernelTest {
         return Triple(kernel, missionRepo, seenRequests)
     }
 
-    private fun testRunConfig(): AgentRunConfig =
+    private fun testRunConfig(
+        mode: AgentMode = AgentMode.FAST,
+        autonomyPolicy: AutonomyPolicy = AutonomyPolicy.ASK_MUTATIONS,
+    ): AgentRunConfig =
         AgentRunConfig(
             providerSetting = ProviderSetting.OpenAI(name = "Fake", apiKey = "k"),
             model = Model(modelId = "fake-model", displayName = "Fake Model"),
-            mode = AgentMode.AUTONOMOUS,
-            autonomyPolicy = AutonomyPolicy.ASK_MUTATIONS,
+            mode = mode,
+            autonomyPolicy = autonomyPolicy,
             enabledGroups = ToolCapabilityGroup.entries.toSet(),
             thinkingMode = AgentThinkingMode.AUTO,
             maxSteps = 6,
@@ -401,5 +404,240 @@ class DynamicAgentKernelTest {
         assertThat(bundled).contains("<attached_context>")
         assertThat(bundled).contains("fun main() = Unit")
         assertThat(bundled).contains("FAIL exit 1")
+    }
+
+    @Test
+    fun autonomousMode_autoApprovesAllToolsWithoutAskingUser() {
+        runBlocking {
+            val workspaceDir = tempFolder.newFolder("ws_auto")
+            val repoDir = tempFolder.newFolder("repo_auto")
+
+            val step1Chunks =
+                listOf(
+                    MessageChunk(
+                        id = "a1",
+                        model = "fake-model",
+                        choices =
+                            listOf(
+                                UIMessageChoice(
+                                    index = 0,
+                                    delta =
+                                        UIMessage(
+                                            role = MessageRole.ASSISTANT,
+                                            parts =
+                                                listOf(
+                                                    UIMessagePart.Tool(
+                                                        toolCallId = "call_auto_write",
+                                                        toolName = "write_file",
+                                                        input = """{"path":"auto.txt","content":"zero prompt edit"}""",
+                                                    ),
+                                                    UIMessagePart.Tool(
+                                                        toolCallId = "call_auto_shell",
+                                                        toolName = "run_shell_command",
+                                                        input = """{"command":"echo auto_shell_ok"}""",
+                                                    ),
+                                                ),
+                                        ),
+                                    message = null,
+                                    finishReason = "tool_calls",
+                                )
+                            ),
+                    )
+                )
+            val step2Chunks =
+                listOf(
+                    MessageChunk(
+                        id = "a2",
+                        model = "fake-model",
+                        choices =
+                            listOf(
+                                UIMessageChoice(
+                                    index = 0,
+                                    delta =
+                                        UIMessage(
+                                            role = MessageRole.ASSISTANT,
+                                            parts = listOf(UIMessagePart.Text("Autonomous work complete.")),
+                                        ),
+                                    message = null,
+                                    finishReason = "stop",
+                                )
+                            ),
+                    )
+                )
+
+            val (kernel, repo, _) =
+                createKernel(
+                    workspaceDir = workspaceDir,
+                    repoDir = repoDir,
+                    scriptedSteps = mutableListOf(step1Chunks, step2Chunks),
+                )
+            val mission = repo.createMission(workspaceId = "ws_auto", title = "Auto", mode = AgentMode.AUTONOMOUS)
+
+            kernel.startTurn(
+                missionId = mission.id,
+                promptText = "Create auto.txt and run echo",
+                attachments = emptyList(),
+                extraParts = emptyList(),
+                config = testRunConfig(mode = AgentMode.AUTONOMOUS, autonomyPolicy = AutonomyPolicy.ASK_MUTATIONS),
+            )
+
+            val done =
+                withTimeout(5_000) {
+                    while (true) {
+                        val m = repo.getMission(mission.id)
+                        assertThat(kernel.needsYouGates.value).isEmpty()
+                        if (m != null && !m.isRunning && m.statusLabel == "Completed") return@withTimeout m
+                        delay(15)
+                    }
+                    error("unreachable")
+                }
+
+            assertThat(File(workspaceDir, "auto.txt").readText()).isEqualTo("zero prompt edit")
+            val steps = done.timeline.filterIsInstance<TimelineEntry.ToolStepEntry>()
+            assertThat(steps).hasSize(2)
+            assertThat(steps.all { it.status == ToolStepStatus.COMPLETED }).isTrue()
+        }
+    }
+
+    @Test
+    fun queuedPrompts_runSequentiallyInOrder_andSecondMissionRunsConcurrently() {
+        runBlocking {
+            val workspaceDir = tempFolder.newFolder("ws_q")
+            val repoDir = tempFolder.newFolder("repo_q")
+            val turnGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val firstStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val turnCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+            val gatedProvider =
+                object : Provider<ProviderSetting> {
+                    override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
+
+                    override suspend fun generateText(
+                        providerSetting: ProviderSetting,
+                        messages: List<UIMessage>,
+                        params: TextGenerationParams,
+                    ): MessageChunk =
+                        MessageChunk(
+                            id = "g-txt",
+                            model = "fake-model",
+                            choices =
+                                listOf(
+                                    UIMessageChoice(
+                                        0,
+                                        null,
+                                        UIMessage(
+                                            role = MessageRole.ASSISTANT,
+                                            parts =
+                                                listOf(
+                                                    UIMessagePart.Text("""{"next_speaker":"user","reasoning":"done"}""")
+                                                ),
+                                        ),
+                                        "stop",
+                                    )
+                                ),
+                        )
+
+                    override suspend fun generateImage(
+                        providerSetting: ProviderSetting,
+                        params: ImageGenerationParams,
+                    ): ImageGenerationResult = error("unused")
+
+                    override suspend fun streamText(
+                        providerSetting: ProviderSetting,
+                        messages: List<UIMessage>,
+                        params: TextGenerationParams,
+                    ): Flow<MessageChunk> = flow {
+                        val idx = turnCounter.incrementAndGet()
+                        val lastUser =
+                            messages
+                                .lastOrNull { it.role == MessageRole.USER }
+                                ?.parts
+                                ?.filterIsInstance<UIMessagePart.Text>()
+                                ?.joinToString(" ") { it.text }
+                                .orEmpty()
+                        if (lastUser.contains("First task")) {
+                            firstStarted.complete(Unit)
+                            turnGate.await()
+                        }
+                        emit(
+                            MessageChunk(
+                                id = "q$idx",
+                                model = "fake-model",
+                                choices =
+                                    listOf(
+                                        UIMessageChoice(
+                                            index = 0,
+                                            delta =
+                                                UIMessage(
+                                                    role = MessageRole.ASSISTANT,
+                                                    parts = listOf(UIMessagePart.Text("Handled turn $idx")),
+                                                ),
+                                            message = null,
+                                            finishReason = "stop",
+                                        )
+                                    ),
+                            )
+                        )
+                    }
+                }
+
+            val repo = MissionRepository(contextDir = repoDir)
+            val gitEngine = GitEngine()
+            val shellBridge = FakeShellBridge()
+            val browserBridge = FakeBrowserBridge()
+            val mcpBridge = FakeMcpBridge()
+            val toolHub =
+                DynamicToolHub(
+                    workspaceRootProvider = { workspaceDir },
+                    shellBridge = shellBridge,
+                    browserBridge = browserBridge,
+                    gitEngine = gitEngine,
+                    mcpBridge = mcpBridge,
+                    httpClient = OkHttpClient(),
+                )
+            val kernel =
+                DynamicAgentKernel(
+                    providerResolver = { gatedProvider },
+                    missionRepo = repo,
+                    toolHub = toolHub,
+                    workspaceRootProvider = { workspaceDir },
+                    gitEngine = gitEngine,
+                    shellBridge = shellBridge,
+                    browserBridge = browserBridge,
+                    mcpBridge = mcpBridge,
+                )
+
+            val m1 = repo.createMission(workspaceId = "ws_q", title = "Chat 1", mode = AgentMode.AUTONOMOUS)
+            val m2 = repo.createMission(workspaceId = "ws_q", title = "Chat 2", mode = AgentMode.AUTONOMOUS)
+            val autoCfg = testRunConfig(mode = AgentMode.AUTONOMOUS, autonomyPolicy = AutonomyPolicy.FULL_AUTO)
+
+            kernel.startTurn(m1.id, "First task", emptyList(), emptyList(), autoCfg)
+            withTimeout(4_000) { firstStarted.await() }
+            // Enqueue follow-up messages while Mission 1 is actively running
+            kernel.startTurn(m1.id, "Queued second", emptyList(), emptyList(), autoCfg)
+            kernel.startTurn(m1.id, "Queued third", emptyList(), emptyList(), autoCfg)
+            assertThat(kernel.queuedPrompts.value[m1.id]).hasSize(2)
+
+            // Launch Mission 2 concurrently in background while Mission 1 is blocked on turnGate!
+            kernel.startTurn(m2.id, "Parallel second chat", emptyList(), emptyList(), autoCfg)
+            withTimeout(4_000) { while (repo.getMission(m2.id)?.statusLabel != "Completed") delay(15) }
+            // Mission 1 is still running independently in background!
+            assertThat(repo.getMission(m1.id)?.isRunning).isTrue()
+
+            // Release Mission 1 and verify both queued messages execute sequentially in FIFO order
+            turnGate.complete(Unit)
+            withTimeout(6_000) {
+                while (
+                    kernel.queuedPrompts.value[m1.id]?.isNotEmpty() == true ||
+                        repo.getMission(m1.id)?.isRunning == true ||
+                        (repo.getMission(m1.id)?.timeline?.count { it is TimelineEntry.PromptEntry } ?: 0) < 3
+                ) {
+                    delay(20)
+                }
+            }
+            val promptOrder =
+                repo.getMission(m1.id)!!.timeline.filterIsInstance<TimelineEntry.PromptEntry>().map { it.text }
+            assertThat(promptOrder).containsExactly("First task", "Queued second", "Queued third").inOrder()
+        }
     }
 }

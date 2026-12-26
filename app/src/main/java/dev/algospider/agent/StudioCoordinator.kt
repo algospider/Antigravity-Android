@@ -88,6 +88,8 @@ data class CodeEditorBuffer(
         get() = savedText != draftText
 }
 
+data class ComposerDraft(val text: String = "", val mediaParts: List<UIMessagePart> = emptyList())
+
 data class PendingSetupTerminalTask(
     val label: String,
     val isRunning: Boolean = true,
@@ -137,6 +139,9 @@ class StudioCoordinator(
     private val _attachments = MutableStateFlow<List<ContextAttachment>>(emptyList())
     val attachments: StateFlow<List<ContextAttachment>> = _attachments.asStateFlow()
 
+    private val _draftsByMission = MutableStateFlow<Map<String, ComposerDraft>>(emptyMap())
+    val draftsByMission: StateFlow<Map<String, ComposerDraft>> = _draftsByMission.asStateFlow()
+
     private val _workspaceFiles = MutableStateFlow<List<File>>(emptyList())
     val workspaceFiles: StateFlow<List<File>> = _workspaceFiles.asStateFlow()
 
@@ -176,11 +181,24 @@ class StudioCoordinator(
     val isConfigLoaded: StateFlow<Boolean> = configStore.isLoaded
     val missions: StateFlow<List<MissionRecord>> = kernel.missions
     val needsYouGates: StateFlow<List<NeedsYouGate>> = kernel.needsYouGates
+    val queuedPrompts = kernel.queuedPrompts
+    val activeRunningMissionCount: StateFlow<Int> = kernel.activeRunningMissionCount
 
     init {
         missionRepo.clearAllRunningFlags()
         refreshWorkspaceData()
         scope.launch { configStore.state.collect { cfg -> mcpClient.syncServers(cfg.mcpServers) } }
+        scope.launch {
+            kernel.missions.collect { allMissions ->
+                val running = allMissions.filter { it.isRunning }
+                val summary =
+                    running.firstOrNull()?.let { first ->
+                        if (running.size == 1) "${first.title}: ${first.statusLabel}"
+                        else "${running.size} missions running · ${first.title}"
+                    }
+                terminalRuntime.updateServiceActiveMissions(running.size, summary)
+            }
+        }
     }
 
     fun selectDestination(dest: StudioDestination) {
@@ -332,6 +350,38 @@ class StudioCoordinator(
         _activeDestination.value = StudioDestination.MISSION
     }
 
+    fun updateDraftText(missionId: String, text: String) {
+        if (missionId.isBlank()) return
+        val cur = _draftsByMission.value[missionId] ?: ComposerDraft()
+        _draftsByMission.value = _draftsByMission.value + (missionId to cur.copy(text = text))
+    }
+
+    fun addDraftMedia(missionId: String, part: UIMessagePart) {
+        if (missionId.isBlank()) return
+        val cur = _draftsByMission.value[missionId] ?: ComposerDraft()
+        _draftsByMission.value = _draftsByMission.value + (missionId to cur.copy(mediaParts = cur.mediaParts + part))
+    }
+
+    fun removeDraftMediaAt(missionId: String, index: Int) {
+        if (missionId.isBlank()) return
+        val cur = _draftsByMission.value[missionId] ?: return
+        _draftsByMission.value =
+            _draftsByMission.value +
+                (missionId to cur.copy(mediaParts = cur.mediaParts.filterIndexed { i, _ -> i != index }))
+    }
+
+    fun clearDraft(missionId: String) {
+        _draftsByMission.value = _draftsByMission.value - missionId
+    }
+
+    fun cancelQueuedPrompt(missionId: String, queueItemId: String) {
+        kernel.cancelQueuedPrompt(missionId, queueItemId)
+    }
+
+    fun steerQueuedPromptNow(missionId: String, queueItemId: String) {
+        kernel.steerQueuedPromptNow(missionId, queueItemId)
+    }
+
     fun submitPrompt(prompt: String, extraParts: List<UIMessagePart> = emptyList()) {
         val cfg = config.value
         val resolved = cfg.resolveActiveProviderAndModel()
@@ -344,6 +394,8 @@ class StudioCoordinator(
         val missionId = _activeMissionId.value
         val sentAttachments = _attachments.value
         _attachments.value = emptyList()
+        clearDraft(missionId)
+        val effectiveApproval = if (cfg.defaultMode == AgentMode.AUTONOMOUS) ApprovalMode.YOLO else cfg.approvalMode
 
         kernel.startTurn(
             missionId = missionId,
@@ -357,10 +409,12 @@ class StudioCoordinator(
                     fallbackProviderSetting = fallback?.first,
                     fallbackModel = fallback?.second,
                     mode = cfg.defaultMode,
-                    autonomyPolicy = cfg.autonomyPolicy,
+                    autonomyPolicy =
+                        if (cfg.defaultMode == AgentMode.AUTONOMOUS) AutonomyPolicy.FULL_AUTO else cfg.autonomyPolicy,
                     enabledGroups = cfg.enabledGroups,
                     thinkingMode = cfg.thinkingMode,
-                    approvalModeOverride = cfg.approvalMode,
+                    approvalModeOverride = effectiveApproval,
+                    workspaceRootPath = workspaceStore.activeWorkspace.value.path,
                     enableNextSpeakerCheck = cfg.enableNextSpeakerCheck,
                     enableLoopDetection = cfg.enableLoopDetection,
                     autoCompressThresholdRatio = cfg.autoCompressThresholdRatio,
@@ -600,7 +654,31 @@ class StudioCoordinator(
         _pendingSetupTask.value = null
     }
 
-    fun setMode(mode: AgentMode) = scope.launch { configStore.update { it.copy(defaultMode = mode) } }
+    fun setMode(mode: AgentMode) {
+        if (mode == AgentMode.AUTONOMOUS) {
+            kernel.setMissionApprovalMode(_activeMissionId.value, ApprovalMode.YOLO)
+        }
+        scope.launch {
+            configStore.update { cfg ->
+                if (mode == AgentMode.AUTONOMOUS) {
+                    cfg.copy(
+                        defaultMode = mode,
+                        autonomyPolicy = AutonomyPolicy.FULL_AUTO,
+                        approvalMode = ApprovalMode.YOLO,
+                    )
+                } else {
+                    val nextPolicy =
+                        if (cfg.autonomyPolicy == AutonomyPolicy.FULL_AUTO) AutonomyPolicy.AUTO_WORKSPACE
+                        else cfg.autonomyPolicy
+                    cfg.copy(
+                        defaultMode = mode,
+                        autonomyPolicy = nextPolicy,
+                        approvalMode = nextPolicy.toApprovalMode(mode),
+                    )
+                }
+            }
+        }
+    }
 
     fun setPolicy(policy: AutonomyPolicy) =
         scope.launch {

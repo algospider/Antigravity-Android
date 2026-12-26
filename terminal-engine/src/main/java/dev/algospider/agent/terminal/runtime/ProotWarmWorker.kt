@@ -107,7 +107,7 @@ object WarmWorkerProtocol {
                         cd "${'$'}cwd" 2>/dev/null || cd /home
                         cmd=${'$'}(printf '%s' "${'$'}b64_cmd" | base64 -d 2>/dev/null)
                         eval "${'$'}cmd"
-                    ) > "${'$'}req_dir/out" 2> "${'$'}req_dir/err"
+                    ) < /dev/null > "${'$'}req_dir/out" 2> "${'$'}req_dir/err"
                     rc=${'$'}?
                     printf '%s\n' "${'$'}rc" > "${'$'}req_dir/rc.tmp"
                     mv "${'$'}req_dir/rc.tmp" "${'$'}req_dir/rc" 2>/dev/null || printf '%s\n' "${'$'}rc" > "${'$'}req_dir/rc"
@@ -146,6 +146,9 @@ internal class ProotWarmWorker(
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var signature: EnvSignature? = null
     @Volatile private var unhealthy = false
+    @Volatile
+    var lastBootError: String? = null
+        private set
 
     fun invalidate() {
         unhealthy = false
@@ -354,8 +357,15 @@ internal class ProotWarmWorker(
                         isDaemon = true
                         start()
                     }
+            val errBuf = StringBuilder()
             Thread(
-                    { runCatching { spawned.errorStream.bufferedReader().forEachLine {} } },
+                    {
+                        runCatching {
+                            spawned.errorStream.bufferedReader().forEachLine { line ->
+                                if (errBuf.length < 1024) errBuf.appendLine(line)
+                            }
+                        }
+                    },
                     "antigravity-proot-warm-stderr",
                 )
                 .apply {
@@ -367,6 +377,7 @@ internal class ProotWarmWorker(
             if (!becameReady || !spawned.isAlive) {
                 stdoutReader.interrupt()
                 runCatching { spawned.destroyForcibly() }
+                lastBootError = errBuf.toString().trim().ifEmpty { "Worker exited or timed out during startup" }
                 unhealthy = true
                 return@withLock false
             }

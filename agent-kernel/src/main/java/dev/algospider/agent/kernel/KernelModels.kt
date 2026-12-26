@@ -18,12 +18,14 @@ enum class AutonomyPolicy(val label: String, val description: String) {
     FULL_AUTO("Autonomous", "Auto-approve tools except git push/delete");
 
     fun toApprovalMode(agentMode: AgentMode? = null): ApprovalMode =
-        when (this) {
-            ASK_MUTATIONS -> ApprovalMode.DEFAULT
-            AUTO_WORKSPACE -> ApprovalMode.AUTO_EDIT
-            FULL_AUTO -> ApprovalMode.YOLO
-        }.let { mapped ->
-            if (agentMode == AgentMode.PLANNING && this == ASK_MUTATIONS) ApprovalMode.DEFAULT else mapped
+        if (agentMode == AgentMode.AUTONOMOUS || this == FULL_AUTO) {
+            ApprovalMode.YOLO
+        } else {
+            when (this) {
+                ASK_MUTATIONS -> ApprovalMode.DEFAULT
+                AUTO_WORKSPACE -> ApprovalMode.AUTO_EDIT
+                FULL_AUTO -> ApprovalMode.YOLO
+            }
         }
 }
 

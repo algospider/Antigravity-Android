@@ -72,6 +72,7 @@ data class AgentRunConfig(
     val thinkingMode: AgentThinkingMode,
     val maxSteps: Int = 40,
     val approvalModeOverride: ApprovalMode? = null,
+    val workspaceRootPath: String? = null,
     val fallbackProviderSetting: ProviderSetting? = null,
     val fallbackModel: Model? = null,
     val enableNextSpeakerCheck: Boolean = true,
@@ -82,12 +83,23 @@ data class AgentRunConfig(
 ) {
     fun effectiveApprovalMode(): ApprovalMode =
         approvalModeOverride
-            ?: if (mode == AgentMode.PLANNING && autonomyPolicy == AutonomyPolicy.ASK_MUTATIONS) {
-                ApprovalMode.DEFAULT
+            ?: if (mode == AgentMode.AUTONOMOUS || autonomyPolicy == AutonomyPolicy.FULL_AUTO) {
+                ApprovalMode.YOLO
             } else {
                 autonomyPolicy.toApprovalMode(mode)
             }
 }
+
+data class QueuedPromptItem(
+    val id: String,
+    val missionId: String,
+    val text: String,
+    val attachmentLabels: List<String>,
+    val attachments: List<ContextAttachment>,
+    val extraParts: List<UIMessagePart>,
+    val config: AgentRunConfig,
+    val queuedAtMs: Long = System.currentTimeMillis(),
+)
 
 /**
  * Unified Antigravity Mobile Agent Kernel powered by the full Gemini CLI TypeScript-to-Kotlin core (`AgentSession`,
@@ -142,6 +154,7 @@ class DynamicAgentKernel(
         val spillService: ToolOutputSpillService,
         val repoMapService: RepoMapService,
         val checkpointService: CheckpointService,
+        @Volatile var lockedWorkspaceRoot: File?,
         var modelRouter: ModelRouterService,
         var chat: GeminiChat,
         var client: GeminiClient,
@@ -156,7 +169,17 @@ class DynamicAgentKernel(
     private val _needsYouGates = MutableStateFlow<List<NeedsYouGate>>(emptyList())
     val needsYouGates: StateFlow<List<NeedsYouGate>> = _needsYouGates.asStateFlow()
 
+    private val _queuedPrompts = MutableStateFlow<Map<String, List<QueuedPromptItem>>>(emptyMap())
+    val queuedPrompts: StateFlow<Map<String, List<QueuedPromptItem>>> = _queuedPrompts.asStateFlow()
+
+    private val _activeRunningMissionCount = MutableStateFlow(0)
+    val activeRunningMissionCount: StateFlow<Int> = _activeRunningMissionCount.asStateFlow()
+
     val missions: StateFlow<List<MissionRecord>> = missionRepo.missions
+
+    private fun refreshRunningMissionCount() {
+        _activeRunningMissionCount.value = runningJobs.values.count { it.isActive }
+    }
 
     private val stateRoot: File
         get() = File(missionRepo.rootDir, "kernel-state").apply { mkdirs() }
@@ -175,9 +198,23 @@ class DynamicAgentKernel(
         val trimmed = promptText.trim()
         if (trimmed.isEmpty()) return
 
-        // If already running, treat new composer input as live USER_STEERING instead of aborting work!
+        // If this mission is already running, enqueue the prompt cleanly in visible order so it runs
+        // automatically next (or can be injected mid-turn via steerQueuedPromptNow), without canceling current work.
         if (runningJobs[missionId]?.isActive == true && trimmed != "/compress") {
-            scope.launch { steerMission(missionId, trimmed) }
+            val queued =
+                QueuedPromptItem(
+                    id = UUID.randomUUID().toString(),
+                    missionId = missionId,
+                    text = trimmed,
+                    attachmentLabels = attachments.map { it.label },
+                    attachments = attachments,
+                    extraParts = extraParts,
+                    config = config,
+                )
+            _queuedPrompts.update { cur ->
+                val list = cur[missionId].orEmpty() + queued
+                cur + (missionId to list)
+            }
             return
         }
 
@@ -186,6 +223,7 @@ class DynamicAgentKernel(
         val job =
             scope.launch {
                 val runtime = ensureRuntime(missionId, config, current)
+                val effectiveWorkspaceRoot = runtime.lockedWorkspaceRoot ?: workspaceRootProvider()
                 val attachmentLabels = attachments.map { it.label }
 
                 // Direct `/compress` slash action execution without a wasteful chat turn.
@@ -197,7 +235,7 @@ class DynamicAgentKernel(
                 val expandedPrompt = DynamicContextAssembler.expandSlashPrompt(trimmed)
                 val attachmentsContext =
                     DynamicContextAssembler.buildAttachmentsContextBlock(
-                        workspaceRoot = workspaceRootProvider(),
+                        workspaceRoot = effectiveWorkspaceRoot,
                         attachments = attachments,
                         gitEngine = gitEngine,
                         shellBridge = shellBridge,
@@ -242,6 +280,7 @@ class DynamicAgentKernel(
                 val tracker = TimelineSegmentTracker(turnStartMs = System.currentTimeMillis())
 
                 val collectorJob: Job? = null
+                var wasCancelled = false
                 try {
                     val todosSummary =
                         missionRepo.getMission(missionId)?.tasks.orEmpty().joinToString("\n") {
@@ -267,6 +306,7 @@ class DynamicAgentKernel(
                         onEvent = { ev -> handleSessionEvent(missionId, ev, tracker) },
                     )
                 } catch (_: CancellationException) {
+                    wasCancelled = true
                     appendTimeline(missionId, TimelineEntry.ErrorEntry(UUID.randomUUID().toString(), "Stopped by user"))
                     updateMission(missionId) {
                         it.copy(isRunning = false, statusLabel = "Stopped", updatedAt = System.currentTimeMillis())
@@ -281,9 +321,59 @@ class DynamicAgentKernel(
                     collectorJob?.cancel()
                     finalizeStreamingEntries(missionId, tracker)
                     clearMissionGates(missionId)
+                    runningJobs.remove(missionId, kotlin.coroutines.coroutineContext[Job])
+                    refreshRunningMissionCount()
+                    if (!wasCancelled) {
+                        val nextQueued = dequeueNextQueuedPrompt(missionId)
+                        if (nextQueued != null) {
+                            startTurn(
+                                missionId = missionId,
+                                promptText = nextQueued.text,
+                                attachments = nextQueued.attachments,
+                                extraParts = nextQueued.extraParts,
+                                config = nextQueued.config,
+                            )
+                        }
+                    }
                 }
             }
         runningJobs[missionId] = job
+        refreshRunningMissionCount()
+    }
+
+    private fun dequeueNextQueuedPrompt(missionId: String): QueuedPromptItem? {
+        var popped: QueuedPromptItem? = null
+        _queuedPrompts.update { cur ->
+            val list = cur[missionId].orEmpty()
+            if (list.isEmpty()) {
+                popped = null
+                cur
+            } else {
+                popped = list.first()
+                val remaining = list.drop(1)
+                if (remaining.isEmpty()) cur - missionId else cur + (missionId to remaining)
+            }
+        }
+        return popped
+    }
+
+    fun cancelQueuedPrompt(missionId: String, queueItemId: String) {
+        _queuedPrompts.update { cur ->
+            val remaining = cur[missionId].orEmpty().filterNot { it.id == queueItemId }
+            if (remaining.isEmpty()) cur - missionId else cur + (missionId to remaining)
+        }
+    }
+
+    fun steerQueuedPromptNow(missionId: String, queueItemId: String) {
+        var target: QueuedPromptItem? = null
+        _queuedPrompts.update { cur ->
+            val list = cur[missionId].orEmpty()
+            target = list.firstOrNull { it.id == queueItemId }
+            val remaining = list.filterNot { it.id == queueItemId }
+            if (remaining.isEmpty()) cur - missionId else cur + (missionId to remaining)
+        }
+        val found = target ?: return
+        scope.launch { steerMission(missionId, found.text) }
     }
 
     suspend fun steerMission(missionId: String, text: String) {
@@ -304,8 +394,10 @@ class DynamicAgentKernel(
 
     fun stopMission(missionId: String) {
         runningJobs.remove(missionId)?.cancel()
+        _queuedPrompts.update { cur -> cur - missionId }
         runtimes[missionId]?.messageBus?.cancelAllPending("Mission stopped by user")
         clearMissionGates(missionId)
+        refreshRunningMissionCount()
         updateMission(missionId) {
             it.copy(isRunning = false, statusLabel = "Stopped", updatedAt = System.currentTimeMillis())
         }
@@ -409,6 +501,8 @@ class DynamicAgentKernel(
 
     private fun ensureRuntime(missionId: String, config: AgentRunConfig, missionRecord: MissionRecord): MissionRuntime {
         val existing = runtimes[missionId]
+        val missionLockedRoot =
+            config.workspaceRootPath?.takeIf { it.isNotBlank() }?.let(::File) ?: workspaceRootProvider()
         val router =
             ModelRouterService(
                 primaryProvider = config.providerSetting,
@@ -417,6 +511,7 @@ class DynamicAgentKernel(
                 fallbackModel = config.fallbackModel,
             )
         if (existing != null) {
+            existing.lockedWorkspaceRoot = missionLockedRoot
             existing.modelRouter = router
             existing.policyEngine.setApprovalMode(config.effectiveApprovalMode())
             config.customPolicyRules.forEach { existing.policyEngine.addRule(it, persist = false) }
@@ -443,6 +538,8 @@ class DynamicAgentKernel(
             return existing
         }
 
+        val missionRootProvider: () -> File = { runtimes[missionId]?.lockedWorkspaceRoot ?: missionLockedRoot }
+
         val plansDir = File(stateRoot, "plans/$missionId")
         val policyEngine =
             PolicyEngine(
@@ -455,7 +552,7 @@ class DynamicAgentKernel(
         val injectionService = InjectionService()
         val memoryManager =
             MemoryContextManager(
-                workspaceRootProvider = workspaceRootProvider,
+                workspaceRootProvider = missionRootProvider,
                 globalConfigDir = globalMemoryDir,
                 privateMemoryDir = File(stateRoot, "memory/$missionId"),
             )
@@ -463,15 +560,15 @@ class DynamicAgentKernel(
         val recordingService = ChatRecordingService(File(stateRoot, "sessions/$missionId.jsonl"))
         val topicState = TopicState(missionRecord.activeTopicTitle, missionRecord.activeTopicIntent)
         val trackerService = TrackerService(File(stateRoot, "tracker/$missionId"))
-        val skillManager = SkillManager(workspaceRootProvider, globalMemoryDir).apply { discoverSkills() }
+        val skillManager = SkillManager(missionRootProvider, globalMemoryDir).apply { discoverSkills() }
         val agentRegistry =
-            AgentRegistry(workspaceRootProvider, globalMemoryDir).apply { refresh(policyEngine.approvalMode) }
+            AgentRegistry(missionRootProvider, globalMemoryDir).apply { refresh(policyEngine.approvalMode) }
         val hookSystem = HookSystem()
         val fileObservationTracker = FileObservationTracker()
         val spillService = ToolOutputSpillService(File(stateRoot, "spills/$missionId"))
-        val repoMapService = RepoMapService(workspaceRootProvider)
+        val repoMapService = RepoMapService(missionRootProvider)
         val checkpointService =
-            CheckpointService(workspaceRootProvider, File(stateRoot, "checkpoints/$missionId"), fileObservationTracker)
+            CheckpointService(missionRootProvider, File(stateRoot, "checkpoints/$missionId"), fileObservationTracker)
 
         val (recoveredTurns, recoveredMeta) = recordingService.loadRecoveredSession()
         val chat =
@@ -516,6 +613,7 @@ class DynamicAgentKernel(
                 spillService = spillService,
                 repoMapService = repoMapService,
                 checkpointService = checkpointService,
+                lockedWorkspaceRoot = missionLockedRoot,
                 modelRouter = router,
                 chat = chat,
                 client = placeholderClient,
@@ -624,7 +722,7 @@ class DynamicAgentKernel(
         val subagentRunIds = ConcurrentHashMap<String, String>()
         return ToolExecutionContext(
             missionId = missionId,
-            workspaceRootProvider = workspaceRootProvider,
+            workspaceRootProvider = { runtime.lockedWorkspaceRoot ?: workspaceRootProvider() },
             plansDir = File(stateRoot, "plans/$missionId"),
             globalConfigDir = globalMemoryDir,
             shellBridge = shellBridge,

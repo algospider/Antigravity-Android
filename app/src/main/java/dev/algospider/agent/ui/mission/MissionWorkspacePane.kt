@@ -87,6 +87,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.algospider.agent.ComposerDraft
 import dev.algospider.agent.StudioCoordinator
 import dev.algospider.agent.kernel.AgentMode
 import dev.algospider.agent.kernel.AgentThinkingMode
@@ -96,6 +97,7 @@ import dev.algospider.agent.kernel.ContextAttachment
 import dev.algospider.agent.kernel.ContextAttachmentKind
 import dev.algospider.agent.kernel.DynamicContextAssembler
 import dev.algospider.agent.kernel.NeedsYouGate
+import dev.algospider.agent.kernel.QueuedPromptItem
 import dev.algospider.agent.kernel.TaskState
 import dev.algospider.agent.kernel.TimelineEntry
 import dev.algospider.agent.kernel.ToolStepStatus
@@ -117,13 +119,19 @@ fun MissionWorkspacePane(
 ) {
     val colors = LocalAntigravityColors.current
     val mission by coordinator.activeMission.collectAsState()
+    val activeMissionId by coordinator.activeMissionId.collectAsState()
     val config by coordinator.config.collectAsState()
     val attachments by coordinator.attachments.collectAsState()
+    val draftsByMission by coordinator.draftsByMission.collectAsState()
+    val queuedPromptsMap by coordinator.queuedPrompts.collectAsState()
     val workspaceFiles by coordinator.workspaceFiles.collectAsState()
     val activeWorkspace by coordinator.workspaceStore.activeWorkspace.collectAsState()
     val allGates by coordinator.needsYouGates.collectAsState()
 
     val currentMission = mission
+    val resolvedMissionId = currentMission?.id ?: activeMissionId
+    val currentDraft = draftsByMission[resolvedMissionId] ?: ComposerDraft()
+    val queuedForMission = queuedPromptsMap[resolvedMissionId].orEmpty()
     val activeGates = remember(allGates, currentMission) { allGates.filter { it.missionId == currentMission?.id } }
     val needsCredentials = remember(config) { config.activeNeedsCredentials() }
     val modelLabel =
@@ -146,7 +154,12 @@ fun MissionWorkspacePane(
         // Compact contextual strip: active progress, topic pill, approval mode & context compaction
         val activeTopic = currentMission?.activeTopicTitle.orEmpty()
         val estCtx = currentMission?.estimatedContextTokens ?: 0
-        val activeApproval = currentMission?.approvalMode ?: config.approvalMode
+        val activeApproval =
+            if (currentMission?.mode == AgentMode.AUTONOMOUS && currentMission.approvalMode == ApprovalMode.AUTO_EDIT) {
+                ApprovalMode.YOLO
+            } else {
+                currentMission?.approvalMode ?: config.approvalMode
+            }
         val showContextStrip =
             currentMission?.isRunning == true ||
                 activeTopic.isNotBlank() ||
@@ -214,7 +227,7 @@ fun MissionWorkspacePane(
                                             ApprovalMode.DEFAULT -> "Ask"
                                             ApprovalMode.AUTO_EDIT -> "Auto-Edit"
                                             ApprovalMode.PLAN -> "Plan"
-                                            ApprovalMode.YOLO -> "Full Auto"
+                                            ApprovalMode.YOLO -> "Autonomous · Zero Prompts"
                                         },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = modeTint,
@@ -307,16 +320,31 @@ fun MissionWorkspacePane(
             )
         }
 
+        // Queued follow-up messages when agent is busy (run sequentially on finish, or tap Steer Now)
+        if (queuedForMission.isNotEmpty()) {
+            QueuedMessagesStrip(
+                items = queuedForMission,
+                onSteerNow = { queueItemId -> coordinator.steerQueuedPromptNow(resolvedMissionId, queueItemId) },
+                onCancel = { queueItemId -> coordinator.cancelQueuedPrompt(resolvedMissionId, queueItemId) },
+            )
+        }
+
         // Dynamic Antigravity Composer
         DynamicComposerBar(
             isRunning = currentMission?.isRunning == true,
+            queuedCount = queuedForMission.size,
             mode = config.defaultMode,
             thinkingMode = config.thinkingMode,
             modelLabel = modelLabel,
             needsCredentials = needsCredentials,
+            inputText = currentDraft.text,
+            mediaParts = currentDraft.mediaParts,
             attachments = attachments,
             workspaceFiles = workspaceFiles,
             workspaceRoot = File(activeWorkspace.path),
+            onInputTextChange = { text -> coordinator.updateDraftText(resolvedMissionId, text) },
+            onAddMediaPart = { part -> coordinator.addDraftMedia(resolvedMissionId, part) },
+            onRemoveMediaPart = { idx -> coordinator.removeDraftMediaAt(resolvedMissionId, idx) },
             onCycleMode = {
                 val modes = AgentMode.entries
                 val next = modes[(modes.indexOf(config.defaultMode) + 1) % modes.size]
@@ -1725,15 +1753,83 @@ private fun InlineNeedsYouGateCard(gate: NeedsYouGate, remaining: Int, onResolve
 }
 
 @Composable
+private fun QueuedMessagesStrip(
+    items: List<QueuedPromptItem>,
+    onSteerNow: (String) -> Unit,
+    onCancel: (String) -> Unit,
+) {
+    val colors = LocalAntigravityColors.current
+    Column(
+        modifier = Modifier.fillMaxWidth().background(colors.sidebar).padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = "QUEUED (${items.size}) · Runs automatically after current task",
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = colors.accent,
+        )
+        items.forEachIndexed { idx, item ->
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.card,
+                border = BorderStroke(1.dp, colors.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "${idx + 1}. ${item.text}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.foreground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = colors.accentMuted,
+                        onClick = { onSteerNow(item.id) },
+                    ) {
+                        Text(
+                            text = "Steer",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.accent,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
+                    IconButton(onClick = { onCancel(item.id) }, modifier = Modifier.size(22.dp)) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "Cancel queued prompt",
+                            tint = colors.mutedForeground,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DynamicComposerBar(
     isRunning: Boolean,
+    queuedCount: Int,
     mode: AgentMode,
     thinkingMode: AgentThinkingMode,
     modelLabel: String,
     needsCredentials: Boolean,
+    inputText: String,
+    mediaParts: List<UIMessagePart>,
     attachments: List<ContextAttachment>,
     workspaceFiles: List<File>,
     workspaceRoot: File,
+    onInputTextChange: (String) -> Unit,
+    onAddMediaPart: (UIMessagePart) -> Unit,
+    onRemoveMediaPart: (Int) -> Unit,
     onCycleMode: () -> Unit,
     onCycleThinking: () -> Unit,
     onOpenModelSelector: () -> Unit,
@@ -1745,8 +1841,6 @@ private fun DynamicComposerBar(
 ) {
     val colors = LocalAntigravityColors.current
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    var inputText by remember { mutableStateOf("") }
-    var mediaParts by remember { mutableStateOf<List<UIMessagePart>>(emptyList()) }
     var showMentionMenu by remember { mutableStateOf(false) }
     var showSlashMenu by remember { mutableStateOf(false) }
 
@@ -1754,17 +1848,13 @@ private fun DynamicComposerBar(
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
             uri ?: return@rememberLauncherForActivityResult
             val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
-            mediaParts =
-                mediaParts +
-                    if (mime.startsWith("image/")) {
-                        UIMessagePart.Image(url = uri.toString())
-                    } else {
-                        UIMessagePart.Document(
-                            url = uri.toString(),
-                            fileName = uri.lastPathSegment ?: "file",
-                            mime = mime,
-                        )
-                    }
+            onAddMediaPart(
+                if (mime.startsWith("image/")) {
+                    UIMessagePart.Image(url = uri.toString())
+                } else {
+                    UIMessagePart.Document(url = uri.toString(), fileName = uri.lastPathSegment ?: "file", mime = mime)
+                }
+            )
         }
 
     val mentionQuery =
@@ -1798,7 +1888,7 @@ private fun DynamicComposerBar(
                                 "Attach latest PTY / command output",
                             ) {
                                 onAttachSpecial(ContextAttachmentKind.TERMINAL)
-                                stripTrigger(inputText, '@') { inputText = it }
+                                stripTrigger(inputText, '@') { onInputTextChange(it) }
                                 showMentionMenu = false
                             }
                             PickerRow(
@@ -1808,7 +1898,7 @@ private fun DynamicComposerBar(
                                 "Attach current WebView DOM & console logs",
                             ) {
                                 onAttachSpecial(ContextAttachmentKind.BROWSER)
-                                stripTrigger(inputText, '@') { inputText = it }
+                                stripTrigger(inputText, '@') { onInputTextChange(it) }
                                 showMentionMenu = false
                             }
                             PickerRow(
@@ -1818,7 +1908,7 @@ private fun DynamicComposerBar(
                                 "Attach active workspace git diff",
                             ) {
                                 onAttachSpecial(ContextAttachmentKind.CHANGES)
-                                stripTrigger(inputText, '@') { inputText = it }
+                                stripTrigger(inputText, '@') { onInputTextChange(it) }
                                 showMentionMenu = false
                             }
                         }
@@ -1831,7 +1921,7 @@ private fun DynamicComposerBar(
                         val rel = PathSafety.relativePath(workspaceRoot, f)
                         PickerRow(Icons.Outlined.Code, colors.link, f.name, rel) {
                             onAttachFile(f)
-                            stripTrigger(inputText, '@') { inputText = it }
+                            stripTrigger(inputText, '@') { onInputTextChange(it) }
                             showMentionMenu = false
                         }
                     }
@@ -1858,7 +1948,7 @@ private fun DynamicComposerBar(
                             "/${cmd.command} — ${cmd.title}",
                             cmd.description,
                         ) {
-                            inputText = "/${cmd.command} "
+                            onInputTextChange("/${cmd.command} ")
                             showSlashMenu = false
                         }
                     }
@@ -1910,7 +2000,7 @@ private fun DynamicComposerBar(
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = colors.secondary,
-                                onClick = { mediaParts = mediaParts.filterIndexed { i, _ -> i != idx } },
+                                onClick = { onRemoveMediaPart(idx) },
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1936,7 +2026,9 @@ private fun DynamicComposerBar(
                 ) {
                     if (inputText.isEmpty()) {
                         Text(
-                            "Ask or build… (@ context, / commands)",
+                            if (isRunning)
+                                "Type to queue next message${if (queuedCount > 0) " ($queuedCount queued)" else ""}…"
+                            else "Ask or build… (@ context, / commands)",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.placeholder,
                             maxLines = 1,
@@ -1946,7 +2038,7 @@ private fun DynamicComposerBar(
                     BasicTextField(
                         value = inputText,
                         onValueChange = { v ->
-                            inputText = v
+                            onInputTextChange(v)
                             showSlashMenu = v.startsWith("/") && !v.contains(' ')
                             val lastAt = v.lastIndexOf('@')
                             showMentionMenu = lastAt >= 0 && !v.substring(lastAt).contains(' ')
@@ -2094,29 +2186,37 @@ private fun DynamicComposerBar(
                     }
 
                     if (isRunning) {
-                        val hasSteer = inputText.isNotBlank()
+                        val hasQueueDraft =
+                            inputText.isNotBlank() || attachments.isNotEmpty() || mediaParts.isNotEmpty()
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (hasSteer) {
+                            if (hasQueueDraft) {
                                 Surface(
-                                    shape = CircleShape,
+                                    shape = RoundedCornerShape(999.dp),
                                     color = colors.accent,
                                     onClick = {
                                         val t = inputText
                                         val mp = mediaParts
-                                        inputText = ""
-                                        mediaParts = emptyList()
+                                        onInputTextChange("")
                                         showMentionMenu = false
                                         showSlashMenu = false
                                         onSend(t, mp)
                                     },
-                                    modifier = Modifier.size(36.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
                                         Icon(
                                             Icons.AutoMirrored.Outlined.Send,
-                                            "Steer running mission",
+                                            "Queue message",
                                             tint = colors.onAccent,
-                                            modifier = Modifier.size(16.dp),
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            "Queue",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onAccent,
                                         )
                                     }
                                 }
@@ -2146,8 +2246,7 @@ private fun DynamicComposerBar(
                                 if (!ready) return@Surface
                                 val t = inputText
                                 val mp = mediaParts
-                                inputText = ""
-                                mediaParts = emptyList()
+                                onInputTextChange("")
                                 showMentionMenu = false
                                 showSlashMenu = false
                                 onSend(t, mp)

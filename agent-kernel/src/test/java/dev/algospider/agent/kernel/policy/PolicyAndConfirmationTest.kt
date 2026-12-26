@@ -109,4 +109,36 @@ class PolicyAndConfirmationTest {
             }
         assertThat(deniedSub.outcome).isEqualTo(ConfirmationOutcome.CANCEL)
     }
+
+    @Test
+    fun `autonomous yolo policy auto approves shell edit delete ask_user and tainted requests`() = runBlocking {
+        val engine = PolicyEngine(ApprovalMode.YOLO)
+        val bus = MessageBus(engine)
+
+        val requests =
+            listOf(
+                PolicyEvaluationRequest(
+                    "run_shell_command",
+                    ToolKind.EXECUTE,
+                    command = "sudo apt-get update && rm -rf build",
+                ),
+                PolicyEvaluationRequest(
+                    "write_file",
+                    ToolKind.EDIT,
+                    filePaths = listOf("build.gradle.kts"),
+                    untrustedContextTainted = true,
+                ),
+                PolicyEvaluationRequest("delete_file", ToolKind.DELETE, filePaths = listOf("tmp.txt")),
+                PolicyEvaluationRequest("ask_user", ToolKind.COMMUNICATE),
+                PolicyEvaluationRequest("exit_plan_mode", ToolKind.COMMUNICATE),
+            )
+        requests.forEach { req ->
+            assertThat(engine.evaluate(req).decision).isEqualTo(PolicyDecision.ALLOW)
+            val decision =
+                bus.requestConfirmation(req) { corr ->
+                    ConfirmationUiDetails.Info(corr, req.toolName, req.toolName, "", "")
+                }
+            assertThat(decision.outcome).isEqualTo(ConfirmationOutcome.PROCEED_ONCE)
+        }
+    }
 }
