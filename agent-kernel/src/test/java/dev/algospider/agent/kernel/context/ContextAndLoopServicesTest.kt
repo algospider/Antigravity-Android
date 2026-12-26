@@ -168,4 +168,106 @@ class ContextAndLoopServicesTest {
         assertThat(res.modelText).startsWith(payload.take(40))
         assertThat(res.modelText).endsWith(payload.takeLast(30))
     }
+
+    @Test
+    fun `toolRegistry parseArgsResult flags malformed json and validateRequiredArgs checks schema safely`() {
+        val malformed = dev.algospider.agent.kernel.tools.ToolRegistry.parseArgsResult("""{"file_path":""")
+        assertThat(malformed.parseError).isNotNull()
+        assertThat(malformed.args).isEmpty()
+
+        val valid =
+            dev.algospider.agent.kernel.tools.ToolRegistry.parseArgsResult(
+                """```json
+{"file_path":"Main.kt"}
+```"""
+            )
+        assertThat(valid.parseError).isNull()
+        assertThat(valid.args.containsKey("file_path")).isTrue()
+
+        val readTool = dev.algospider.agent.kernel.tools.ReadFileTool()
+        val missingRead =
+            dev.algospider.agent.kernel.tools.ToolRegistry.validateRequiredArgs(
+                readTool,
+                kotlinx.serialization.json.buildJsonObject {},
+            )
+        assertThat(missingRead).contains("file_path")
+
+        val aliasRead =
+            dev.algospider.agent.kernel.tools.ToolRegistry.validateRequiredArgs(
+                readTool,
+                kotlinx.serialization.json.buildJsonObject {
+                    put("path", kotlinx.serialization.json.JsonPrimitive("Main.kt"))
+                },
+            )
+        assertThat(aliasRead).isNull()
+
+        // Deletion / empty replacement strings must still pass required validation on edit_file & write_file.
+        val replaceTool = dev.algospider.agent.kernel.tools.ReplaceTool()
+        val deleteSnippetValid =
+            dev.algospider.agent.kernel.tools.ToolRegistry.validateRequiredArgs(
+                replaceTool,
+                kotlinx.serialization.json.buildJsonObject {
+                    put("file_path", kotlinx.serialization.json.JsonPrimitive("Main.kt"))
+                    put("old_string", kotlinx.serialization.json.JsonPrimitive("unused()"))
+                    put("new_string", kotlinx.serialization.json.JsonPrimitive(""))
+                },
+            )
+        assertThat(deleteSnippetValid).isNull()
+    }
+
+    @Test
+    fun `fileObservationTracker refreshObservedFiles and forkSnapshot prevent false stale conflicts`() {
+        val dir = java.nio.file.Files.createTempDirectory("obs_refresh_test").toFile()
+        try {
+            val file = File(dir, "Sample.kt").apply { writeText("val v = 1\n") }
+            val tracker = dev.algospider.agent.kernel.fs.FileObservationTracker()
+            tracker.recordObserved(file)
+
+            // Simulate external write or shell side-effect before refresh
+            file.writeText("val v = 2\n")
+            assertThat(tracker.verifyCanEdit(file)).contains("Stale file conflict")
+
+            tracker.refreshObservedFiles()
+            assertThat(tracker.verifyCanEdit(file)).isNull()
+
+            val subagentTracker = tracker.forkSnapshot()
+            assertThat(subagentTracker.verifyCanEdit(file)).isNull()
+
+            // Subagent independently detects mutations happening after fork
+            file.writeText("val v = 3\n")
+            assertThat(subagentTracker.verifyCanEdit(file)).contains("Stale file conflict")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `historyTrim drops single turn pairs cleanly and shrinks oversized tool outputs`() {
+        val turns =
+            listOf(
+                HistoryTurn(
+                    role = TurnRole.USER,
+                    parts = listOf(HistoryPart.Text("build app")),
+                    isUserTurnBoundary = true,
+                ),
+                HistoryTurn(role = TurnRole.MODEL, parts = listOf(HistoryPart.FunctionCall("c1", "read_file", "{}"))),
+                HistoryTurn(
+                    role = TurnRole.USER,
+                    parts = listOf(HistoryPart.FunctionResponse("c1", "read_file", "x".repeat(12_000))),
+                ),
+                HistoryTurn(role = TurnRole.MODEL, parts = listOf(HistoryPart.FunctionCall("c2", "glob", "{}"))),
+                HistoryTurn(role = TurnRole.USER, parts = listOf(HistoryPart.FunctionResponse("c2", "glob", "Main.kt"))),
+            )
+        val trimmed = dev.algospider.agent.kernel.context.HistoryTrim.dropIndexes(turns, maxTurns = 3)
+        assertThat(trimmed).hasSize(3)
+        assertThat(trimmed[0].role).isEqualTo(TurnRole.USER)
+        assertThat(trimmed[1].role).isEqualTo(TurnRole.MODEL)
+        assertThat(trimmed[2].role).isEqualTo(TurnRole.USER)
+
+        val shrunk = dev.algospider.agent.kernel.context.HistoryTrim.shrinkOversizedParts(turns, maxChars = 1_000)
+        assertThat(shrunk).isNotNull()
+        val respText = (shrunk!![2].parts.single() as HistoryPart.FunctionResponse).responseText
+        assertThat(respText.length).isLessThan(1_200)
+        assertThat(respText).contains("truncated")
+    }
 }

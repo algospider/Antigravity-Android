@@ -187,7 +187,15 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                                     runCatching { json.parseToJsonElement(cleanJson).jsonObjectOrNull }.getOrNull()
                                         ?: return@forEach
                                 if (root["error"] != null) {
-                                    throw root["error"]!!.parseErrorDetail()
+                                    val streamErr = root["error"]!!.parseErrorDetail()
+                                    val msg = streamErr.message.orEmpty()
+                                    if (!emittedAnyChunk && compatLevel < 2 && shouldRetryWithCompatStrip(msg)) {
+                                        runCatching { eventSource.cancel() }
+                                        startAttempt(compatLevel + 1)
+                                        return
+                                    }
+                                    close(streamErr)
+                                    return
                                 }
                                 val chunkId = root["id"]?.jsonPrimitive?.contentOrNull ?: ""
                                 val model = root["model"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -263,10 +271,12 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
             low.contains("unrecognized") ||
             low.contains("unknown") ||
             low.contains("unsupported") ||
+            low.contains("not supported") ||
             low.contains("reasoning") ||
             low.contains("thinking") ||
             low.contains("chat_template") ||
             low.contains("stream_options") ||
+            low.contains("include_usage") ||
             low.contains("temperature") ||
             low.contains("top_p") ||
             low.contains("invalid")
@@ -290,7 +300,14 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
 
         return buildJsonObject {
                 put("model", params.model.modelId)
-                put("messages", buildMessages(messages, includeHistoryReasoning = replayReasoning))
+                put(
+                    "messages",
+                    buildMessages(
+                        messages,
+                        includeHistoryReasoning = replayReasoning,
+                        includeGoogleExtraContent = host.contains("generativelanguage.googleapis.com"),
+                    ),
+                )
 
                 if (compatStripLevel < 2 && isModelAllowTemperature(params.model)) {
                     if (params.temperature != null) put("temperature", params.temperature)
@@ -425,19 +442,31 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && !ModelRegistry.GPT_5.match(model.modelId)
     }
 
-    private fun buildMessages(messages: List<UIMessage>, includeHistoryReasoning: Boolean = true) = buildJsonArray {
+    private fun buildMessages(
+        messages: List<UIMessage>,
+        includeHistoryReasoning: Boolean = true,
+        includeGoogleExtraContent: Boolean = false,
+    ) = buildJsonArray {
         val filteredMessages = messages.filter { it.isValidToUpload() }
 
         filteredMessages.forEach { message ->
             if (message.role == MessageRole.ASSISTANT) {
-                addAssistantMessages(message, includeReasoning = includeHistoryReasoning)
+                addAssistantMessages(
+                    message,
+                    includeReasoning = includeHistoryReasoning,
+                    includeGoogleExtraContent = includeGoogleExtraContent,
+                )
             } else {
                 addNonAssistantMessage(message)
             }
         }
     }
 
-    private fun JsonArrayBuilder.addAssistantMessages(message: UIMessage, includeReasoning: Boolean) {
+    private fun JsonArrayBuilder.addAssistantMessages(
+        message: UIMessage,
+        includeReasoning: Boolean,
+        includeGoogleExtraContent: Boolean,
+    ) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<UIMessagePart>()
         var reasoningPart: UIMessagePart.Reasoning? = null
@@ -462,6 +491,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                             contentParts = contentBuffer,
                             tools = group.tools,
                             reasoningPart = reasoningPart,
+                            includeGoogleExtraContent = includeGoogleExtraContent,
                         )
                         ?.let { assistantMessage -> add(assistantMessage) }
                     contentBuffer.clear()
@@ -487,7 +517,12 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
 
         // 输出剩余内容
         if (contentBuffer.isNotEmpty() || reasoningPart != null) {
-            buildAssistantMessageJson(contentParts = contentBuffer, tools = emptyList(), reasoningPart = reasoningPart)
+            buildAssistantMessageJson(
+                    contentParts = contentBuffer,
+                    tools = emptyList(),
+                    reasoningPart = reasoningPart,
+                    includeGoogleExtraContent = includeGoogleExtraContent,
+                )
                 ?.let { assistantMessage -> add(assistantMessage) }
         }
     }
@@ -496,6 +531,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         contentParts: List<UIMessagePart>,
         tools: List<UIMessagePart.Tool>,
         reasoningPart: UIMessagePart.Reasoning?,
+        includeGoogleExtraContent: Boolean = false,
     ): JsonObject? {
         val hasUsableContent =
             contentParts.any { part ->
@@ -577,6 +613,17 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                                             put("arguments", tool.input)
                                         },
                                     )
+                                    if (includeGoogleExtraContent) {
+                                        tool.metadata
+                                            ?.get("thoughtSignature")
+                                            ?.jsonPrimitiveOrNull
+                                            ?.contentOrNull
+                                            ?.let { sig ->
+                                                putJsonObject("extra_content") {
+                                                    putJsonObject("google") { put("thought_signature", sig) }
+                                                }
+                                            }
+                                    }
                                 }
                             )
                         }
@@ -677,17 +724,35 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                         )
                     }
                     toolCalls.forEach { toolCalls ->
-                        val type = toolCalls.jsonObject["type"]?.jsonPrimitive?.contentOrNull
+                        val callObj = toolCalls.jsonObject
+                        val type = callObj["type"]?.jsonPrimitive?.contentOrNull
                         if (!type.isNullOrEmpty() && type != "function") error("tool call type not supported: $type")
-                        val toolCallId = toolCalls.jsonObject["id"]?.jsonPrimitive?.contentOrNull
-                        val toolName =
-                            toolCalls.jsonObject["function"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
-                        val argEl = toolCalls.jsonObject["function"]?.jsonObject?.get("arguments")
+                        val streamIndex = callObj["index"]?.jsonPrimitive?.intOrNull
+                        val toolCallId = callObj["id"]?.jsonPrimitive?.contentOrNull
+                        val toolName = callObj["function"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                        val argEl = callObj["function"]?.jsonObject?.get("arguments")
                         val arguments =
                             when (argEl) {
                                 is JsonPrimitive -> argEl.contentOrNull ?: ""
                                 is JsonObject -> argEl.toString()
                                 else -> ""
+                            }
+                        val thoughtSig =
+                            callObj["extra_content"]
+                                ?.jsonObjectOrNull
+                                ?.get("google")
+                                ?.jsonObjectOrNull
+                                ?.get("thought_signature")
+                                ?.jsonPrimitiveOrNull
+                                ?.contentOrNull
+                        val toolMeta =
+                            if (streamIndex != null || thoughtSig != null) {
+                                buildJsonObject {
+                                    if (streamIndex != null) put("streamIndex", streamIndex)
+                                    if (thoughtSig != null) put("thoughtSignature", thoughtSig)
+                                }
+                            } else {
+                                null
                             }
                         add(
                             UIMessagePart.Tool(
@@ -695,6 +760,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                                 toolName = toolName ?: "",
                                 input = arguments,
                                 output = emptyList(),
+                                metadata = toolMeta,
                             )
                         )
                     }

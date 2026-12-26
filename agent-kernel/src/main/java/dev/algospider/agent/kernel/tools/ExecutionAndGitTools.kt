@@ -137,6 +137,9 @@ class ShellTool : DeclarativeTool {
                             onLiveOutput(rollingLines.joinToString("\n"))
                         },
                     )
+                // Re-sync observed file hashes so legitimate shell side-effects (npm install, formatters) do not
+                // trigger false stale-file blocks.
+                context.fileObservationTracker.refreshObservedFiles()
                 val combined = buildString {
                     append("Output:\n")
                     append(res.output.ifBlank { "(empty)" }.truncateWithNotice(28_000))

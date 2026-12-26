@@ -42,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 import kotlinx.serialization.json.JsonArray
@@ -206,44 +207,49 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         params: TextGenerationParams,
     ): MessageChunk =
         withContext(Dispatchers.IO) {
-            val requestBody = buildCompletionRequestBody(messages, params)
+            var lastErr: String = "Unknown Google error"
+            for (stripThinking in listOf(false, true)) {
+                val requestBody = buildCompletionRequestBody(messages, params, stripThinking = stripThinking)
 
-            val url =
-                buildUrl(
-                    providerSetting = providerSetting,
-                    path =
-                        if (providerSetting.vertexAI) {
-                            "publishers/google/models/${params.model.modelId}:generateContent"
-                        } else {
-                            "models/${params.model.modelId}:generateContent"
-                        },
-                )
+                val url =
+                    buildUrl(
+                        providerSetting = providerSetting,
+                        path =
+                            if (providerSetting.vertexAI) {
+                                "publishers/google/models/${params.model.modelId}:generateContent"
+                            } else {
+                                "models/${params.model.modelId}:generateContent"
+                            },
+                    )
 
-            val request =
-                transformRequest(
-                    providerSetting = providerSetting,
-                    request =
-                        Request.Builder()
-                            .url(url)
-                            .headers(params.customHeaders.toHeaders())
-                            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                            .configureReferHeaders(providerSetting.baseUrl)
-                            .build(),
-                )
+                val request =
+                    transformRequest(
+                        providerSetting = providerSetting,
+                        request =
+                            Request.Builder()
+                                .url(url)
+                                .headers(params.customHeaders.toHeaders())
+                                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                                .configureReferHeaders(providerSetting.baseUrl)
+                                .build(),
+                    )
 
-            val response = client.newCall(request).await()
-            if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
-            }
+                val response = client.newCall(request).await()
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    lastErr = "Failed to get response: ${response.code} $bodyStr"
+                    if (!stripThinking && response.code == 400 && bodyStr.contains("thinking", ignoreCase = true)) {
+                        continue
+                    }
+                    throw Exception(lastErr)
+                }
 
-            val bodyStr = response.body.string()
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
 
-            val candidates = bodyJson["candidates"]!!.jsonArray
-            val usage = bodyJson["usageMetadata"]?.jsonObject
+                val candidates = bodyJson["candidates"]!!.jsonArray
+                val usage = bodyJson["usageMetadata"]?.jsonObject
 
-            val messageChunk =
-                MessageChunk(
+                return@withContext MessageChunk(
                     id = Uuid.random().toString(),
                     model = params.model.modelId,
                     choices =
@@ -257,8 +263,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         },
                     usage = parseUsageMeta(usage),
                 )
-
-            messageChunk
+            }
+            throw Exception(lastErr)
         }
 
     override suspend fun streamText(
@@ -266,117 +272,142 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<MessageChunk> = callbackFlow {
-        val requestBody = buildCompletionRequestBody(messages, params)
+        val factory = EventSources.createFactory(client)
+        var activeEventSource: EventSource? = null
+        var emittedAnyChunk = false
 
-        val url =
-            buildUrl(
+        suspend fun startAttempt(stripThinking: Boolean) {
+            val requestBody = buildCompletionRequestBody(messages, params, stripThinking = stripThinking)
+
+            val url =
+                buildUrl(
+                        providerSetting = providerSetting,
+                        path =
+                            if (providerSetting.vertexAI) {
+                                "publishers/google/models/${params.model.modelId}:streamGenerateContent"
+                            } else {
+                                "models/${params.model.modelId}:streamGenerateContent"
+                            },
+                    )
+                    .newBuilder()
+                    .addQueryParameter("alt", "sse")
+                    .build()
+
+            val request =
+                transformRequest(
                     providerSetting = providerSetting,
-                    path =
-                        if (providerSetting.vertexAI) {
-                            "publishers/google/models/${params.model.modelId}:streamGenerateContent"
-                        } else {
-                            "models/${params.model.modelId}:streamGenerateContent"
-                        },
+                    request =
+                        Request.Builder()
+                            .url(url)
+                            .headers(params.customHeaders.toHeaders())
+                            .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                            .configureReferHeaders(providerSetting.baseUrl)
+                            .build(),
                 )
-                .newBuilder()
-                .addQueryParameter("alt", "sse")
-                .build()
 
-        val request =
-            transformRequest(
-                providerSetting = providerSetting,
-                request =
-                    Request.Builder()
-                        .url(url)
-                        .headers(params.customHeaders.toHeaders())
-                        .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                        .configureReferHeaders(providerSetting.baseUrl)
-                        .build(),
-            )
+            Log.i(TAG, "streamText(stripThinking=$stripThinking): ${json.encodeToString(requestBody)}")
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+            val listener =
+                object : EventSourceListener() {
+                    override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                        Log.i(TAG, "onEvent: $data")
 
-        val listener =
-            object : EventSourceListener() {
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                    Log.i(TAG, "onEvent: $data")
+                        try {
+                            val jsonData = json.parseToJsonElement(data).jsonObject
+                            val reason =
+                                jsonData["promptFeedback"]
+                                    ?.jsonObject
+                                    ?.get("blockReason")
+                                    ?.jsonPrimitiveOrNull
+                                    ?.contentOrNull
+                            if (reason != null) {
+                                close(RuntimeException("Prompt feedback: $reason"))
+                                return
+                            }
+                            val candidates = jsonData["candidates"]?.jsonArray ?: return
+                            if (candidates.isEmpty()) return
+                            val usage = parseUsageMeta(jsonData["usageMetadata"] as? JsonObject)
+                            val messageChunk =
+                                MessageChunk(
+                                    id = Uuid.random().toString(),
+                                    model = params.model.modelId,
+                                    choices =
+                                        candidates.mapIndexed { index, candidate ->
+                                            val candidateObj = candidate.jsonObject
+                                            val content = candidateObj["content"]?.jsonObject
+                                            val groundingMetadata = candidateObj["groundingMetadata"]?.jsonObject
+                                            val finishReason =
+                                                candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull
 
-                    try {
-                        val jsonData = json.parseToJsonElement(data).jsonObject
-                        val reason =
-                            jsonData["promptFeedback"]
-                                ?.jsonObject
-                                ?.get("blockReason")
-                                ?.jsonPrimitiveOrNull
-                                ?.contentOrNull
-                        if (reason != null) {
-                            close(RuntimeException("Prompt feedback: $reason"))
-                        }
-                        val candidates = jsonData["candidates"]?.jsonArray ?: return
-                        if (candidates.isEmpty()) return
-                        val usage = parseUsageMeta(jsonData["usageMetadata"] as? JsonObject)
-                        val messageChunk =
-                            MessageChunk(
-                                id = Uuid.random().toString(),
-                                model = params.model.modelId,
-                                choices =
-                                    candidates.mapIndexed { index, candidate ->
-                                        val candidateObj = candidate.jsonObject
-                                        val content = candidateObj["content"]?.jsonObject
-                                        val groundingMetadata = candidateObj["groundingMetadata"]?.jsonObject
-                                        val finishReason = candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull
-
-                                        val message =
-                                            content?.let {
-                                                parseMessage(
-                                                    buildJsonObject {
-                                                        put("role", JsonPrimitive("model"))
-                                                        put("content", it)
-                                                        groundingMetadata?.let { groundingMetadata ->
-                                                            put("groundingMetadata", groundingMetadata)
+                                            val message =
+                                                content?.let {
+                                                    parseMessage(
+                                                        buildJsonObject {
+                                                            put("role", JsonPrimitive("model"))
+                                                            put("content", it)
+                                                            groundingMetadata?.let { groundingMetadata ->
+                                                                put("groundingMetadata", groundingMetadata)
+                                                            }
                                                         }
-                                                    }
-                                                )
-                                            }
+                                                    )
+                                                }
 
-                                        UIMessageChoice(
-                                            index = index,
-                                            delta = message,
-                                            message = null,
-                                            finishReason = finishReason,
-                                        )
-                                    },
-                                usage = usage,
-                            )
+                                            UIMessageChoice(
+                                                index = index,
+                                                delta = message,
+                                                message = null,
+                                                finishReason = finishReason,
+                                            )
+                                        },
+                                    usage = usage,
+                                )
 
-                        trySend(messageChunk)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                        println("[onEvent] 解析错误: $data")
+                            emittedAnyChunk = true
+                            trySend(messageChunk)
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            println("[onEvent] 解析错误: $data")
+                        }
+                    }
+
+                    override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                        val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
+                        println("[onFailure] ${failure.message}")
+                        if (
+                            !emittedAnyChunk &&
+                                !stripThinking &&
+                                response?.code == 400 &&
+                                failure.message.orEmpty().contains("thinking", ignoreCase = true)
+                        ) {
+                            runCatching { eventSource.cancel() }
+                            this@callbackFlow.launch { startAttempt(true) }
+                            return
+                        }
+                        close(failure)
+                    }
+
+                    override fun onClosed(eventSource: EventSource) {
+                        println("[awaitClose] 连接已关闭")
+                        close()
                     }
                 }
 
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                    println("[onFailure] ${failure.message}")
-                    close(failure)
-                }
+            activeEventSource = factory.newEventSource(request, listener)
+        }
 
-                override fun onClosed(eventSource: EventSource) {
-                    println("[onClosed] 连接已关闭")
-                    close()
-                }
-            }
-
-        val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
+        startAttempt(false)
 
         awaitClose {
             println("[awaitClose] 关闭eventSource")
-            eventSource.cancel()
+            activeEventSource?.cancel()
         }
     }
 
-    private fun buildCompletionRequestBody(messages: List<UIMessage>, params: TextGenerationParams): JsonObject =
+    private fun buildCompletionRequestBody(
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stripThinking: Boolean = false,
+    ): JsonObject =
         buildJsonObject {
                 // System message if available
                 val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
@@ -416,7 +447,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                 },
                             )
                         }
-                        if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                        if (!stripThinking && params.model.abilities.contains(ModelAbility.REASONING)) {
                             put(
                                 "thinkingConfig",
                                 buildJsonObject {
@@ -490,7 +521,6 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                                                             "exclusiveMinimum",
                                                                             "format",
                                                                             "additionalProperties",
-                                                                            "enum",
                                                                         )
                                                                     ),
                                                         )
@@ -811,7 +841,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     "response",
                     buildJsonObject {
                         val textResult = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-                        put("result", textResult)
+                        put("result", textResult.ifBlank { "(ok)" })
                     },
                 )
             },

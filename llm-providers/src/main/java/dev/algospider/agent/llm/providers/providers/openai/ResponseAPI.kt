@@ -471,6 +471,13 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
                 val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
                 if (type == "function_call") {
+                    val callId = item["call_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: id
+                    val initialArgs =
+                        item["arguments"]
+                            ?.jsonPrimitive
+                            ?.contentOrNull
+                            ?.takeIf { it.isNotBlank() && it != "{}" }
+                            .orEmpty()
                     return MessageChunk(
                         id = id,
                         model = "",
@@ -485,10 +492,11 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                                             parts =
                                                 listOf(
                                                     UIMessagePart.Tool(
-                                                        toolCallId = id,
+                                                        toolCallId = callId,
                                                         toolName = item["name"]?.jsonPrimitive?.content ?: "",
-                                                        input = item["arguments"]?.jsonPrimitive?.content ?: "",
+                                                        input = initialArgs,
                                                         output = emptyList(),
+                                                        metadata = buildJsonObject { put("streamIndex", id) },
                                                     )
                                                 ),
                                         ),
@@ -605,11 +613,11 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                 }
             }
 
-            "response.function_call_arguments.done" -> {
-                val toolCallId = jsonObject["item_id"]?.jsonPrimitive?.content ?: error("item_id not found")
-                val arguments = jsonObject["arguments"]?.jsonPrimitive?.content ?: error("arguments not found")
+            "response.function_call_arguments.delta" -> {
+                val itemId = jsonObject["item_id"]?.jsonPrimitive?.content ?: error("item_id not found")
+                val delta = jsonObject["delta"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 return MessageChunk(
-                    id = toolCallId,
+                    id = itemId,
                     model = "",
                     choices =
                         listOf(
@@ -621,10 +629,46 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                                         parts =
                                             listOf(
                                                 UIMessagePart.Tool(
-                                                    toolCallId = toolCallId,
+                                                    toolCallId = "",
+                                                    toolName = "",
+                                                    input = delta,
+                                                    output = emptyList(),
+                                                    metadata = buildJsonObject { put("streamIndex", itemId) },
+                                                )
+                                            ),
+                                    ),
+                                message = null,
+                                finishReason = null,
+                            )
+                        ),
+                )
+            }
+
+            "response.function_call_arguments.done" -> {
+                val itemId = jsonObject["item_id"]?.jsonPrimitive?.content ?: error("item_id not found")
+                val arguments = jsonObject["arguments"]?.jsonPrimitive?.content ?: error("arguments not found")
+                return MessageChunk(
+                    id = itemId,
+                    model = "",
+                    choices =
+                        listOf(
+                            UIMessageChoice(
+                                index = 0,
+                                delta =
+                                    UIMessage(
+                                        role = MessageRole.ASSISTANT,
+                                        parts =
+                                            listOf(
+                                                UIMessagePart.Tool(
+                                                    toolCallId = itemId,
                                                     toolName = "",
                                                     input = arguments,
                                                     output = emptyList(),
+                                                    metadata =
+                                                        buildJsonObject {
+                                                            put("streamIndex", itemId)
+                                                            put("replaceInput", true)
+                                                        },
                                                 )
                                             ),
                                     ),
@@ -636,10 +680,20 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
             }
 
             "response.completed" -> {
+                val status = jsonObject["response"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
+                val finishReason = if (status == "incomplete") "length" else "stop"
                 return MessageChunk(
                     id = jsonObject["item_id"]?.jsonPrimitive?.contentOrNull ?: "",
                     model = "",
-                    choices = emptyList(),
+                    choices =
+                        listOf(
+                            UIMessageChoice(
+                                index = 0,
+                                delta = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
+                                message = null,
+                                finishReason = finishReason,
+                            )
+                        ),
                     usage = parseTokenUsage(jsonObject["response"]?.jsonObject?.get("usage")?.jsonObject),
                 )
             }

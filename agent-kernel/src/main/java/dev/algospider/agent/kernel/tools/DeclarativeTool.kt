@@ -177,7 +177,7 @@ class ToolRegistry {
     ): List<Tool> {
         return getToolsForModel(approvalMode, includeSubagentTool, excludedTools).map { decl ->
             val baseSchema = decl.schema()
-            val augmentedSchema = augmentWithWaitForPrevious(baseSchema)
+            val augmentedSchema = if (!decl.isParallelizable) augmentWithWaitForPrevious(baseSchema) else baseSchema
             Tool(
                 name = decl.name,
                 description = decl.description,
@@ -207,30 +207,85 @@ class ToolRegistry {
     }
 
     companion object {
+        data class ArgsParseResult(val args: JsonObject, val parseError: String? = null)
+
+        private val nonBlankRequiredKeys =
+            setOf(
+                "command",
+                "file_path",
+                "path",
+                "pattern",
+                "query",
+                "old_string",
+                "patch_text",
+                "name",
+                "url",
+                "plan_filename",
+            )
+
         val json = Json {
             ignoreUnknownKeys = true
             isLenient = true
         }
 
-        fun parseArgsObject(rawJson: String): JsonObject {
+        fun parseArgsObject(rawJson: String): JsonObject = parseArgsResult(rawJson).args
+
+        fun parseArgsResult(rawJson: String): ArgsParseResult {
             val trimmed = rawJson.trim()
-            if (trimmed.isBlank()) return buildJsonObject {}
+            if (trimmed.isBlank()) return ArgsParseResult(buildJsonObject {})
             runCatching {
-                return json.parseToJsonElement(trimmed).jsonObject
+                return ArgsParseResult(json.parseToJsonElement(trimmed).jsonObject)
             }
-            // Strip optional markdown code fences or prose wrapper emitted by smaller models.
             val unfenced = trimmed.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
             runCatching {
-                return json.parseToJsonElement(unfenced).jsonObject
+                return ArgsParseResult(json.parseToJsonElement(unfenced).jsonObject)
             }
             val start = unfenced.indexOf('{')
             val end = unfenced.lastIndexOf('}')
             if (start >= 0 && end > start) {
                 runCatching {
-                    return json.parseToJsonElement(unfenced.substring(start, end + 1)).jsonObject
+                    return ArgsParseResult(json.parseToJsonElement(unfenced.substring(start, end + 1)).jsonObject)
                 }
             }
-            return buildJsonObject {}
+            val errDetail =
+                runCatching { json.parseToJsonElement(trimmed).jsonObject }.exceptionOrNull()?.message
+                    ?: "Malformed JSON"
+            return ArgsParseResult(
+                args = buildJsonObject {},
+                parseError = "Malformed JSON arguments ($errDetail). Received: ${trimmed.take(240)}",
+            )
+        }
+
+        fun validateRequiredArgs(tool: DeclarativeTool, args: JsonObject): String? {
+            val objSchema = tool.schema() as? InputSchema.Obj ?: return null
+            val required = objSchema.required.orEmpty()
+            if (required.isEmpty()) return null
+            val missing = mutableListOf<String>()
+            for (key in required) {
+                // Accept common legacy path aliases (`path` for `file_path`/`dir_path`, `query` for `pattern`/`symbol`,
+                // etc.)
+                val value =
+                    args[key]
+                        ?: when (key) {
+                            "file_path",
+                            "dir_path" -> args["path"]
+                            "pattern",
+                            "symbol" -> args["query"]
+                            "prompt" -> args["url"] ?: args["task"]
+                            "agent_name" -> args["role"]
+                            "patch_text" -> args["patchText"]
+                            else -> null
+                        }
+                if (value == null || value is kotlinx.serialization.json.JsonNull) {
+                    missing.add(key)
+                } else if (
+                    key in nonBlankRequiredKeys && value is JsonPrimitive && value.isString && value.content.isBlank()
+                ) {
+                    missing.add("$key (must not be blank)")
+                }
+            }
+            if (missing.isEmpty()) return null
+            return "Missing required parameter(s) [${missing.joinToString(", ")}] for '${tool.name}'. Received: ${args.toString().take(240)}"
         }
 
         fun JsonObject.str(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content

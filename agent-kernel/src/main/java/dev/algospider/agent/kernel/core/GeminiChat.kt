@@ -88,6 +88,7 @@ class GeminiChat(
         userTurn: HistoryTurn?,
         approvalMode: ApprovalMode,
         maxAttempts: Int = 3,
+        onContextOverflow: (suspend () -> Boolean)? = null,
     ): Flow<GeminiEvent> = flow {
         if (userTurn != null) {
             appendTurn(userTurn)
@@ -103,6 +104,7 @@ class GeminiChat(
         var nudgeMessage = ""
         var lastError: Throwable? = null
         var succeeded = false
+        var overflowRecovered = false
 
         for (attempt in 1..maxAttempts) {
             val target = modelRouter.selectActiveTarget(approvalMode)
@@ -188,6 +190,19 @@ class GeminiChat(
                 lastError = t
                 val classified = LlmErrorClassifier.classify(t)
                 if (classified.kind == LlmFailureKind.CANCELLED) throw t
+
+                if (
+                    classified.kind == LlmFailureKind.CONTEXT_OVERFLOW &&
+                        !overflowRecovered &&
+                        onContextOverflow != null
+                ) {
+                    if (runCatching { onContextOverflow.invoke() }.getOrDefault(false)) {
+                        overflowRecovered = true
+                        emit(GeminiEvent.Retry(attempt, maxAttempts, 250L, "Compacting history after context limit"))
+                        delay(250L)
+                        continue
+                    }
+                }
 
                 val recovered = modelRouter.tryRecoverFromFailure(classified)
                 if ((!classified.retryable && !recovered) || attempt >= maxAttempts) {

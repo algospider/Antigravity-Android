@@ -21,6 +21,7 @@ data class PendingToolCall(
     val argsJson: String,
     val parsedArgs: JsonObject,
     val thoughtSignature: String? = null,
+    val parseError: String? = null,
 )
 
 enum class SchedulerCallStatus {
@@ -90,16 +91,25 @@ class Scheduler(
         val prepared =
             calls.map { req ->
                 val decl = toolRegistry.getTool(req.toolName)
-                if (decl == null) {
-                    PreparedCall(req, null, "Unknown tool '${req.toolName}'. Check declared tool names.")
-                } else {
-                    val inv = runCatching { decl.createInvocation(req.parsedArgs, context) }
-                    inv.fold(
-                        onSuccess = { PreparedCall(req, it, null) },
-                        onFailure = {
-                            PreparedCall(req, null, "Invalid arguments for '${req.toolName}': ${it.message}")
-                        },
-                    )
+                when {
+                    decl == null ->
+                        PreparedCall(req, null, "Unknown tool '${req.toolName}'. Check declared tool names.")
+                    req.parseError != null ->
+                        PreparedCall(req, null, "Invalid arguments for '${req.toolName}': ${req.parseError}")
+                    else -> {
+                        val reqErr = ToolRegistry.validateRequiredArgs(decl, req.parsedArgs)
+                        if (reqErr != null) {
+                            PreparedCall(req, null, reqErr)
+                        } else {
+                            val inv = runCatching { decl.createInvocation(req.parsedArgs, context) }
+                            inv.fold(
+                                onSuccess = { PreparedCall(req, it, null) },
+                                onFailure = {
+                                    PreparedCall(req, null, "Invalid arguments for '${req.toolName}': ${it.message}")
+                                },
+                            )
+                        }
+                    }
                 }
             }
 

@@ -106,8 +106,20 @@ data class UIMessage(
                         }
 
                         is UIMessagePart.Tool -> {
-                            if (deltaPart.toolCallId.isBlank()) {
-                                // No ID yet - append to the last Tool if it also has no ID
+                            val incomingIndex =
+                                deltaPart.metadata?.get("streamIndex")?.toString()?.takeIf { it.isNotBlank() }
+                            val byIndex =
+                                if (incomingIndex != null) {
+                                    acc.find {
+                                        it is UIMessagePart.Tool &&
+                                            it.metadata?.get("streamIndex")?.toString() == incomingIndex
+                                    } as? UIMessagePart.Tool
+                                } else null
+
+                            if (byIndex != null) {
+                                acc.map { part -> if (part === byIndex) part.merge(deltaPart) else part }
+                            } else if (deltaPart.toolCallId.isBlank()) {
+                                // Only fall back to the last tool when streamIndex is absent.
                                 val lastTool = acc.lastOrNull { it is UIMessagePart.Tool } as? UIMessagePart.Tool
                                 if (lastTool != null) {
                                     acc.map { part -> if (part === lastTool) part.merge(deltaPart) else part }
@@ -123,7 +135,7 @@ data class UIMessage(
                                     acc + deltaPart.copy()
                                 } else {
                                     acc.map { part ->
-                                        if (part is UIMessagePart.Tool && part.toolCallId == deltaPart.toolCallId) {
+                                        if (part === existsPart) {
                                             part.merge(deltaPart)
                                         } else part
                                     }
@@ -471,14 +483,30 @@ sealed class UIMessagePart {
             runCatching { json.parseToJsonElement(input.ifBlank { "{}" }) }.getOrElse { JsonObject(emptyMap()) }
 
         fun merge(other: Tool): Tool {
+            val replaceInput = other.metadata?.get("replaceInput")?.toString()?.trim('"') == "true"
+            val currentMetadata = metadata
+            val incomingMetadata = other.metadata
+            val mergedMetadata =
+                when {
+                    currentMetadata == null -> incomingMetadata
+                    incomingMetadata == null -> currentMetadata
+                    else -> JsonObject(currentMetadata + incomingMetadata)
+                }
+            val mergedToolName =
+                when {
+                    toolName.isBlank() -> other.toolName
+                    other.toolName.isBlank() -> toolName
+                    other.toolName == toolName -> toolName
+                    else -> toolName + other.toolName
+                }
             return Tool(
-                toolCallId = toolCallId,
-                toolName = toolName + other.toolName,
-                input = input + other.input,
+                toolCallId = toolCallId.ifBlank { other.toolCallId },
+                toolName = mergedToolName,
+                input = if (replaceInput) other.input else input + other.input,
                 output = output + other.output,
                 executionState = other.executionState.takeIf { it !is ExecutionState.Pending } ?: executionState,
                 approvalState = approvalState,
-                metadata = if (other.metadata != null) other.metadata else metadata,
+                metadata = mergedMetadata,
             )
         }
     }

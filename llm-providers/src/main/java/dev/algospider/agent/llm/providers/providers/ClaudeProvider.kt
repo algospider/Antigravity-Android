@@ -142,48 +142,55 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         withContext(Dispatchers.IO) {
             val normalizedBaseUrl = ProviderUrlNormalizer.normalizeClaudeBaseUrl(providerSetting.baseUrl)
             val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-            val requestBody = buildMessageRequest(providerSetting, messages, params)
-            val request =
-                Request.Builder()
-                    .url("$normalizedBaseUrl/messages")
-                    .headers(params.customHeaders.toHeaders())
-                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                    .addHeader("x-api-key", key)
-                    .addHeader("anthropic-version", ANTHROPIC_VERSION)
-                    .configureReferHeaders(normalizedBaseUrl)
-                    .build()
+            var lastErrorMsg = "Unknown Claude error"
+            for (compatLevel in 0..1) {
+                val requestBody = buildMessageRequest(providerSetting, messages, params, compatStripLevel = compatLevel)
+                val request =
+                    Request.Builder()
+                        .url("$normalizedBaseUrl/messages")
+                        .headers(params.customHeaders.toHeaders())
+                        .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                        .addHeader("x-api-key", key)
+                        .addHeader("anthropic-version", ANTHROPIC_VERSION)
+                        .configureReferHeaders(normalizedBaseUrl)
+                        .build()
 
-            Log.i(TAG, "generateText: ${json.encodeToString(requestBody)}")
+                Log.i(TAG, "generateText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
 
-            val response = client.newCall(request).await()
-            if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+                val response = client.newCall(request).await()
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    lastErrorMsg = "Failed to get response: ${response.code} $bodyStr"
+                    if (compatLevel == 0 && response.code in listOf(400, 422)) {
+                        continue
+                    }
+                    throw Exception(lastErrorMsg)
+                }
+
+                val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+
+                val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
+                val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
+                val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val usage = parseTokenUsage(bodyJson)
+
+                return@withContext MessageChunk(
+                    id = id,
+                    model = model,
+                    choices =
+                        listOf(
+                            UIMessageChoice(
+                                index = 0,
+                                delta = null,
+                                message = parseMessage(content),
+                                finishReason = stopReason,
+                            )
+                        ),
+                    usage = usage,
+                )
             }
-
-            val bodyStr = response.body?.string() ?: ""
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-
-            // 从 JsonObject 中提取必要的信息
-            val id = bodyJson["id"]?.jsonPrimitive?.contentOrNull ?: ""
-            val model = bodyJson["model"]?.jsonPrimitive?.contentOrNull ?: ""
-            val content = bodyJson["content"]?.jsonArray ?: JsonArray(emptyList())
-            val stopReason = bodyJson["stop_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-            val usage = parseTokenUsage(bodyJson)
-
-            MessageChunk(
-                id = id,
-                model = model,
-                choices =
-                    listOf(
-                        UIMessageChoice(
-                            index = 0,
-                            delta = null,
-                            message = parseMessage(content),
-                            finishReason = stopReason,
-                        )
-                    ),
-                usage = usage,
-            )
+            throw Exception(lastErrorMsg)
         }
 
     override suspend fun streamText(
@@ -193,93 +200,116 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
     ): Flow<MessageChunk> = callbackFlow {
         val normalizedBaseUrl = ProviderUrlNormalizer.normalizeClaudeBaseUrl(providerSetting.baseUrl)
         val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-        val requestBody = buildMessageRequest(providerSetting, messages, params, stream = true)
-        val request =
-            Request.Builder()
-                .url("$normalizedBaseUrl/messages")
-                .headers(params.customHeaders.toHeaders())
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                .addHeader("x-api-key", key)
-                .addHeader("anthropic-version", ANTHROPIC_VERSION)
-                .addHeader("Content-Type", "application/json")
-                .configureReferHeaders(normalizedBaseUrl)
-                .build()
+        val factory = EventSources.createFactory(client)
+        var activeEventSource: EventSource? = null
+        var emittedAnyChunk = false
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        fun startAttempt(compatLevel: Int) {
+            val requestBody =
+                buildMessageRequest(providerSetting, messages, params, stream = true, compatStripLevel = compatLevel)
+            val request =
+                Request.Builder()
+                    .url("$normalizedBaseUrl/messages")
+                    .headers(params.customHeaders.toHeaders())
+                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                    .addHeader("x-api-key", key)
+                    .addHeader("anthropic-version", ANTHROPIC_VERSION)
+                    .addHeader("Content-Type", "application/json")
+                    .configureReferHeaders(normalizedBaseUrl)
+                    .build()
 
-        requestBody["messages"]!!.jsonArray.forEach { Log.i(TAG, "streamText: $it") }
+            Log.i(TAG, "streamText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
 
-        val listener =
-            object : EventSourceListener() {
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                    Log.d(TAG, "onEvent: type=$type, data=$data")
-                    if (data == "[DONE]") {
-                        return
-                    }
+            val listener =
+                object : EventSourceListener() {
+                    override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                        Log.d(TAG, "onEvent: type=$type, data=$data")
+                        if (data == "[DONE]") {
+                            return
+                        }
 
-                    val dataJson = json.parseToJsonElement(data).jsonObject
-                    val deltaMessage =
-                        parseMessage(
-                            buildJsonArray {
-                                val contentBlockObj = dataJson["content_block"]?.jsonObject
-                                val deltaObj = dataJson["delta"]?.jsonObject
-                                if (contentBlockObj != null) {
-                                    add(contentBlockObj)
-                                }
-                                if (deltaObj != null) {
-                                    add(deltaObj)
-                                }
+                        if (type == "error") {
+                            val eventData = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+                            val error =
+                                eventData?.get("error")?.parseErrorDetail()
+                                    ?: RuntimeException("Claude SSE error: $data")
+                            if (!emittedAnyChunk && compatLevel == 0) {
+                                runCatching { eventSource.cancel() }
+                                startAttempt(1)
+                                return
                             }
-                        )
-                    val tokenUsage = parseTokenUsage(dataJson)
-                    val messageChunk =
-                        MessageChunk(
-                            id = id ?: "",
-                            model = "",
-                            choices =
-                                listOf(
-                                    UIMessageChoice(
-                                        index = 0,
-                                        delta = deltaMessage,
-                                        message = null,
-                                        finishReason = null,
-                                    )
-                                ),
-                            usage = tokenUsage,
-                        )
+                            close(error)
+                            return
+                        }
 
-                    when (type) {
-                        "message_stop" -> {
+                        val dataJson = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return
+                        val blockIndex = dataJson["index"]?.jsonPrimitive?.intOrNull
+                        val deltaObj = dataJson["delta"]?.jsonObject
+                        val stopReason = deltaObj?.get("stop_reason")?.jsonPrimitive?.contentOrNull
+                        val deltaMessage =
+                            parseMessage(
+                                buildJsonArray {
+                                    val contentBlockObj = dataJson["content_block"]?.jsonObject
+                                    if (contentBlockObj != null) {
+                                        add(contentBlockObj)
+                                    }
+                                    if (deltaObj != null) {
+                                        add(deltaObj)
+                                    }
+                                },
+                                streamIndex = blockIndex,
+                            )
+                        val tokenUsage = parseTokenUsage(dataJson)
+                        val messageChunk =
+                            MessageChunk(
+                                id = id ?: "",
+                                model = "",
+                                choices =
+                                    listOf(
+                                        UIMessageChoice(
+                                            index = 0,
+                                            delta = deltaMessage,
+                                            message = null,
+                                            finishReason = stopReason,
+                                        )
+                                    ),
+                                usage = tokenUsage,
+                            )
+
+                        if (deltaMessage.parts.isNotEmpty() || stopReason != null || tokenUsage != null) {
+                            emittedAnyChunk = true
+                        }
+                        trySend(messageChunk)
+
+                        if (type == "message_stop") {
                             Log.d(TAG, "Stream ended")
                             close()
                         }
-
-                        "error" -> {
-                            val eventData = json.parseToJsonElement(data).jsonObject
-                            val error = eventData["error"]?.parseErrorDetail()
-                            close(error)
-                        }
                     }
 
-                    trySend(messageChunk)
-                }
+                    override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                        val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
+                        Log.e(TAG, "onFailure(compat=$compatLevel): ${failure.message}")
+                        if (!emittedAnyChunk && compatLevel == 0 && response?.code in listOf(400, 422)) {
+                            runCatching { eventSource.cancel() }
+                            startAttempt(1)
+                            return
+                        }
+                        close(failure)
+                    }
 
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                    Log.e(TAG, "onFailure: ${failure.message}")
-                    close(failure)
+                    override fun onClosed(eventSource: EventSource) {
+                        close()
+                    }
                 }
+            activeEventSource = factory.newEventSource(request, listener)
+        }
 
-                override fun onClosed(eventSource: EventSource) {
-                    close()
-                }
-            }
-
-        val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
+        startAttempt(0)
 
         awaitClose {
             Log.d(TAG, "Closing eventSource")
-            eventSource.cancel()
+            activeEventSource?.cancel()
         }
     }
 
@@ -288,20 +318,22 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean = false,
+        compatStripLevel: Int = 0,
     ): JsonObject {
+        val useCaching = providerSetting.promptCaching && compatStripLevel == 0
         return buildJsonObject {
                 put("model", params.model.modelId)
-                put("messages", buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl))
+                put("messages", buildMessages(messages, useCaching, providerSetting.promptCacheTtl))
                 put("max_tokens", params.maxTokens ?: 64_000)
 
                 // 顶层 cache_control: 让 Anthropic 自动管理缓存断点
-                if (providerSetting.promptCaching) {
+                if (useCaching) {
                     put("cache_control", cacheControlEphemeral(providerSetting.promptCacheTtl))
                 }
 
-                if (params.temperature != null && !params.reasoningLevel.isEnabled)
+                if (params.temperature != null && (!params.reasoningLevel.isEnabled || compatStripLevel > 0))
                     put("temperature", params.temperature)
-                if (params.topP != null) put("top_p", params.topP)
+                if (params.topP != null && compatStripLevel == 0) put("top_p", params.topP)
 
                 put("stream", stream)
 
@@ -317,7 +349,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                                     buildJsonObject {
                                         put("type", "text")
                                         put("text", part.text)
-                                        if (providerSetting.promptCaching && index == systemTextParts.lastIndex) {
+                                        if (useCaching && index == systemTextParts.lastIndex) {
                                             put("cache_control", cacheControlEphemeral(providerSetting.promptCacheTtl))
                                         }
                                     }
@@ -330,7 +362,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 // 处理 thinking
                 // Anthropic 新 API: adaptive 模式 + output_config.effort 控制强度
                 // 旧的 type=enabled + budget_tokens 在 Opus 4.7+ 上已不支持
-                if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                if (compatStripLevel == 0 && params.model.abilities.contains(ModelAbility.REASONING)) {
                     when (params.reasoningLevel) {
                         ReasoningLevel.OFF -> {
                             put("thinking", buildJsonObject { put("type", "disabled") })
@@ -368,7 +400,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                                     put("name", tool.name)
                                     put("description", tool.description)
                                     put("input_schema", json.encodeToJsonElement(tool.parameters()))
-                                    if (providerSetting.promptCaching && index == params.tools.lastIndex) {
+                                    if (useCaching && index == params.tools.lastIndex) {
                                         put("cache_control", cacheControlEphemeral(providerSetting.promptCacheTtl))
                                     }
                                 }
@@ -551,8 +583,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         putJsonArray("content") { output.mapNotNull { it.toContentBlock() }.forEach { add(it) } }
     }
 
-    private fun parseMessage(content: JsonArray): UIMessage {
+    private fun parseMessage(content: JsonArray, streamIndex: Int? = null): UIMessage {
         val parts = mutableListOf<UIMessagePart>()
+        val idxMeta = streamIndex?.let { buildJsonObject { put("streamIndex", it) } }
 
         content.forEach { contentBlock ->
             val block = contentBlock.jsonObject
@@ -601,14 +634,21 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                             toolName = name,
                             input = if (input.isEmpty()) "" else json.encodeToString(input),
                             output = emptyList(),
+                            metadata = idxMeta,
                         )
                     )
                 }
 
                 "input_json_delta" -> {
-                    val input = block["partial_json"]?.jsonPrimitive?.contentOrNull
+                    val input = block["partial_json"]?.jsonPrimitive?.contentOrNull ?: ""
                     parts.add(
-                        UIMessagePart.Tool(toolCallId = "", toolName = "", input = input ?: "", output = emptyList())
+                        UIMessagePart.Tool(
+                            toolCallId = "",
+                            toolName = "",
+                            input = input,
+                            output = emptyList(),
+                            metadata = idxMeta,
+                        )
                     )
                 }
             }

@@ -134,14 +134,26 @@ class Turn(private val promptId: String) {
                     else -> null
                 }
             seenFirst = true
+            val parsedResult = ToolRegistry.parseArgsResult(tool.input)
+            val truncatedByLength =
+                finishReason.equals("MAX_TOKENS", ignoreCase = true) || finishReason.equals("length", ignoreCase = true)
+            val effectiveParseError =
+                parsedResult.parseError?.let { err ->
+                    if (truncatedByLength) {
+                        "$err (Output hit token limit mid-tool-call; break large writes/edits into smaller calls or use replace/apply_patch.)"
+                    } else {
+                        err
+                    }
+                }
             val callId = tool.toolCallId.ifBlank { "call_${promptId}_${UUID.randomUUID().toString().take(8)}" }
             pendingToolCalls.add(
                 PendingToolCall(
                     callId = callId,
                     toolName = tool.toolName,
                     argsJson = tool.input,
-                    parsedArgs = ToolRegistry.parseArgsObject(tool.input),
+                    parsedArgs = parsedResult.args,
                     thoughtSignature = resolvedSig,
+                    parseError = effectiveParseError,
                 )
             )
         }

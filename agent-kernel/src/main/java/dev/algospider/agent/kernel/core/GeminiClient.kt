@@ -6,6 +6,7 @@ import dev.algospider.agent.kernel.confirmation.ConfirmationUiDetails
 import dev.algospider.agent.kernel.context.ChatCompressionService
 import dev.algospider.agent.kernel.context.ContextArchive
 import dev.algospider.agent.kernel.context.HistoryPart
+import dev.algospider.agent.kernel.context.HistoryTrim
 import dev.algospider.agent.kernel.context.HistoryTurn
 import dev.algospider.agent.kernel.context.MemoryContextManager
 import dev.algospider.agent.kernel.context.ToolOutputMaskingService
@@ -265,6 +266,14 @@ class GeminiClient(
             val accumulatedFinalText = StringBuilder()
             val unverifiedModifiedPaths = LinkedHashSet<String>()
             var verificationNudgeSent = false
+            val liveTodosRef = java.util.concurrent.atomic.AtomicReference(activeTodosSummary)
+            val liveToolContext =
+                toolContext.copy(
+                    onTodosChanged = { items ->
+                        liveTodosRef.set(items.joinToString("\n") { "- [${it.state.name.lowercase()}] ${it.title}" })
+                        toolContext.onTodosChanged(items)
+                    }
+                )
 
             while (stepCount < maxSessionTurns) {
                 stepCount++
@@ -307,32 +316,12 @@ class GeminiClient(
                 var invalidStreamMsg: String? = null
                 val promptId = "${toolContext.missionId}_$stepCount"
 
-                chat.sendMessageStream(promptId, nextInputTurn, activeMode).collect { event ->
-                    when (event) {
-                        is GeminiEvent.Content -> {
-                            send(ClientTurnEvent.ContentDelta(event.text))
-                            if (enableLoopDetection) {
-                                val loop = loopDetector.recordStreamTextDeltaAndCheck(event.text)
-                                if (loop.detected) {
-                                    throw LoopDetectedAbort(loop.reason, loop.recoverable)
-                                }
-                            }
-                        }
-                        is GeminiEvent.Thought -> send(ClientTurnEvent.ThoughtDelta(event.subject, event.text))
-                        is GeminiEvent.ToolCallRequest -> pendingCalls.addAll(event.calls)
-                        is GeminiEvent.UsageUpdate -> {
-                            totalUsage =
-                                TokenUsage(
-                                    promptTokens = totalUsage.promptTokens + event.usage.promptTokens,
-                                    completionTokens = totalUsage.completionTokens + event.usage.completionTokens,
-                                    cachedTokens = totalUsage.cachedTokens + event.usage.cachedTokens,
-                                    totalTokens = totalUsage.totalTokens + event.usage.totalTokens,
-                                )
-                            val ctxTokens = chat.estimateContextTokens()
-                            val limit = TokenLimits.tokenLimit(currentTarget.model.modelId)
-                            send(ClientTurnEvent.UsageUpdated(totalUsage, ctxTokens, limit))
-                        }
-                        is GeminiEvent.ContextWindowWillOverflow -> {
+                chat
+                    .sendMessageStream(
+                        promptId = promptId,
+                        userTurn = nextInputTurn,
+                        approvalMode = activeMode,
+                        onContextOverflow = {
                             val forced = compressHistoryNow(force = true)
                             if (forced.status == ChatCompressionService.CompressionStatus.COMPRESSED) {
                                 send(
@@ -342,25 +331,83 @@ class GeminiClient(
                                         contextArchive.readAll().size,
                                     )
                                 )
+                                true
+                            } else {
+                                val currentHistory = chat.getHistory(curated = false)
+                                val targetMaxTurns = (currentHistory.size / 2).coerceAtLeast(2)
+                                val trimmed = HistoryTrim.dropIndexes(currentHistory, maxTurns = targetMaxTurns)
+                                if (trimmed.size < currentHistory.size) {
+                                    contextArchive.appendTurns(
+                                        currentHistory.subList(0, currentHistory.size - trimmed.size)
+                                    )
+                                    chat.replaceHistory(trimmed, recordCompaction = true)
+                                    true
+                                } else {
+                                    val shrunk = HistoryTrim.shrinkOversizedParts(currentHistory)
+                                    if (shrunk != null) {
+                                        chat.replaceHistory(shrunk, recordCompaction = true)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
                             }
-                        }
-                        is GeminiEvent.Retry ->
-                            send(
-                                ClientTurnEvent.RetryScheduled(
-                                    event.attempt,
-                                    event.maxAttempts,
-                                    event.delayMs,
-                                    event.reason,
+                        },
+                    )
+                    .collect { event ->
+                        when (event) {
+                            is GeminiEvent.Content -> {
+                                send(ClientTurnEvent.ContentDelta(event.text))
+                                if (enableLoopDetection) {
+                                    val loop = loopDetector.recordStreamTextDeltaAndCheck(event.text)
+                                    if (loop.detected) {
+                                        throw LoopDetectedAbort(loop.reason, loop.recoverable)
+                                    }
+                                }
+                            }
+                            is GeminiEvent.Thought -> send(ClientTurnEvent.ThoughtDelta(event.subject, event.text))
+                            is GeminiEvent.ToolCallRequest -> pendingCalls.addAll(event.calls)
+                            is GeminiEvent.UsageUpdate -> {
+                                totalUsage =
+                                    TokenUsage(
+                                        promptTokens = totalUsage.promptTokens + event.usage.promptTokens,
+                                        completionTokens = totalUsage.completionTokens + event.usage.completionTokens,
+                                        cachedTokens = totalUsage.cachedTokens + event.usage.cachedTokens,
+                                        totalTokens = totalUsage.totalTokens + event.usage.totalTokens,
+                                    )
+                                val ctxTokens = chat.estimateContextTokens()
+                                val limit = TokenLimits.tokenLimit(currentTarget.model.modelId)
+                                send(ClientTurnEvent.UsageUpdated(totalUsage, ctxTokens, limit))
+                            }
+                            is GeminiEvent.ContextWindowWillOverflow -> {
+                                val forced = compressHistoryNow(force = true)
+                                if (forced.status == ChatCompressionService.CompressionStatus.COMPRESSED) {
+                                    send(
+                                        ClientTurnEvent.ContextCompressed(
+                                            forced.originalTokenCount,
+                                            forced.newTokenCount,
+                                            contextArchive.readAll().size,
+                                        )
+                                    )
+                                }
+                            }
+                            is GeminiEvent.Retry ->
+                                send(
+                                    ClientTurnEvent.RetryScheduled(
+                                        event.attempt,
+                                        event.maxAttempts,
+                                        event.delayMs,
+                                        event.reason,
+                                    )
                                 )
-                            )
-                        is GeminiEvent.InvalidStream -> invalidStreamMsg = event.message
-                        is GeminiEvent.Finished -> {
-                            finishedText = event.assistantText
-                            finishedReason = event.finishReason
+                            is GeminiEvent.InvalidStream -> invalidStreamMsg = event.message
+                            is GeminiEvent.Finished -> {
+                                finishedText = event.assistantText
+                                finishedReason = event.finishReason
+                            }
+                            else -> Unit
                         }
-                        else -> Unit
                     }
-                }
 
                 loopDetector.resetContentTracking()
 
@@ -454,17 +501,19 @@ class GeminiClient(
                         continue
                     }
 
-                    // Check NextSpeakerChecker if model finished unexpectedly or incomplete while todos remain.
+                    // Check NextSpeakerChecker if model finished unexpectedly or incomplete while todos genuinely
+                    // remain.
                     if (enableNextSpeakerCheck && stepCount < maxSessionTurns - 1 && invalidStreamMsg == null) {
+                        val liveTodosSummary = liveTodosRef.get()
+                        val hasPendingTodos =
+                            liveTodosSummary.contains("in_progress") || liveTodosSummary.contains("pending")
                         val speakerRes =
                             nextSpeakerChecker.checkNextSpeaker(
                                 turns = chat.getHistory(curated = false),
                                 providerSetting = currentTarget.providerSetting,
                                 model = currentTarget.model,
-                                hasUnfinishedTodos =
-                                    activeTodosSummary.contains("in_progress") ||
-                                        activeTodosSummary.contains("pending"),
-                                useLlmClassifier = true,
+                                hasUnfinishedTodos = hasPendingTodos,
+                                useLlmClassifier = hasPendingTodos && finishedText.length < 400,
                             )
                         if (speakerRes?.nextSpeaker == NextSpeakerChecker.Speaker.MODEL) {
                             send(ClientTurnEvent.NextSpeakerContinue(speakerRes.reasoning))
@@ -482,7 +531,7 @@ class GeminiClient(
 
                 // Execute all requested tool calls through Scheduler (parallel reads + sequential mutations).
                 val outcomes =
-                    scheduler.scheduleAll(pendingCalls, toolContext, untrustedTainted) { schedEvent ->
+                    scheduler.scheduleAll(pendingCalls, liveToolContext, untrustedTainted) { schedEvent ->
                         when (schedEvent) {
                             is SchedulerEvent.StatusUpdate -> send(ClientTurnEvent.ToolStatus(schedEvent))
                             is SchedulerEvent.LiveOutput -> send(ClientTurnEvent.ToolLiveOutput(schedEvent))

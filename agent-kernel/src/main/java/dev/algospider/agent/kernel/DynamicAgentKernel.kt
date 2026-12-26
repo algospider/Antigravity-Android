@@ -293,7 +293,7 @@ class DynamicAgentKernel(
                             AgentThinkingMode.MEDIUM -> ReasoningLevel.MEDIUM
                             AgentThinkingMode.HIGH -> ReasoningLevel.HIGH
                         }
-                    val excluded = computeExcludedTools(config.enabledGroups)
+                    val excluded = computeExcludedTools(config)
                     runtime.session.runPrompt(
                         prompt = expandedPrompt,
                         attachmentsSummary = attachmentsContext,
@@ -1225,7 +1225,8 @@ class DynamicAgentKernel(
                 )
         }
 
-    private fun computeExcludedTools(enabledGroups: Set<ToolCapabilityGroup>): Set<String> = buildSet {
+    private fun computeExcludedTools(config: AgentRunConfig): Set<String> = buildSet {
+        val enabledGroups = config.enabledGroups
         if (ToolCapabilityGroup.FILES !in enabledGroups) {
             addAll(
                 listOf(
@@ -1247,6 +1248,9 @@ class DynamicAgentKernel(
                     "checkpoint_restore",
                 )
             )
+        } else {
+            // Trim overlapping duplicate declarations from active prompt schemas; aliases/direct calls stay supported.
+            add("search_symbols")
         }
         if (ToolCapabilityGroup.SHELL !in enabledGroups) {
             addAll(listOf("run_shell_command", "run_diagnostics", "start_server", "stop_server", "read_terminal"))
@@ -1271,6 +1275,21 @@ class DynamicAgentKernel(
         }
         if (ToolCapabilityGroup.SUBAGENTS !in enabledGroups) {
             addAll(listOf("delegate_to_agent", "dispatch_parallel_agents"))
+        }
+        // `write_todos` supersedes legacy tracker tools; omit extra task system unless explicitly invoked.
+        addAll(listOf("tracker_create_task", "tracker_update_task", "tracker_list_tasks"))
+        if (config.mode == AgentMode.FAST) {
+            addAll(
+                listOf(
+                    "update_topic",
+                    "semantic_code_search",
+                    "read_earlier",
+                    "checkpoint_save",
+                    "checkpoint_list",
+                    "checkpoint_restore",
+                    "list_mcp_resources",
+                )
+            )
         }
     }
 

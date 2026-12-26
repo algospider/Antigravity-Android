@@ -107,7 +107,24 @@ class ChatCompressionService(private val baseLlmClient: BaseLlmClient) {
                 }
             }
         }
-        return if (candidateSplit in 1 until turns.size) candidateSplit else 0
+        if (candidateSplit in 1 until turns.size) return candidateSplit
+
+        // Inside long single-turn tool loops (no clean USER boundary after index 0), split cleanly before a
+        // MODEL turn whose predecessor is USER so FunctionCall/FunctionResponse pairs are never orphaned.
+        keptTokens = 0
+        var modelCandidateSplit = 0
+        for (i in turns.indices.reversed()) {
+            keptTokens += tokenCounts[i]
+            val turn = turns[i]
+            val isSafeModelStep = i >= 2 && turn.role == TurnRole.MODEL && turns[i - 1].role == TurnRole.USER
+            if (isSafeModelStep) {
+                modelCandidateSplit = i
+                if (keptTokens >= keepTarget) {
+                    return i
+                }
+            }
+        }
+        return if (modelCandidateSplit in 2 until turns.size) modelCandidateSplit else 0
     }
 
     suspend fun compressHistory(
@@ -202,7 +219,13 @@ class ChatCompressionService(private val baseLlmClient: BaseLlmClient) {
                     parts = listOf(HistoryPart.Text("Understood. Continuing cleanly from the state snapshot.")),
                 )
 
-            val compressedHistory = HistoryHardening.hardenHistory(listOf(summaryTurn, summaryAckTurn) + toKeep)
+            val prefixTurns =
+                if (toKeep.firstOrNull()?.role == TurnRole.MODEL) {
+                    listOf(summaryTurn)
+                } else {
+                    listOf(summaryTurn, summaryAckTurn)
+                }
+            val compressedHistory = HistoryHardening.hardenHistory(prefixTurns + toKeep)
             val newTokens = estimateTurnsTokens(compressedHistory)
 
             if (!force && newTokens >= originalTokens) {

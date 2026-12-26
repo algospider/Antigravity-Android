@@ -116,19 +116,76 @@ class ContextArchive(private val archiveFile: File) {
 object HistoryTrim {
     fun dropIndexes(turns: List<HistoryTurn>, maxTurns: Int, keepFromIndex: Int = Int.MAX_VALUE): List<HistoryTurn> {
         if (turns.size <= maxTurns) return turns
-        val lastBoundary =
-            turns.indexOfLast { it.role == TurnRole.USER && it.isUserTurnBoundary }.takeIf { it > 0 } ?: return turns
-        val newestProtected = minOf(lastBoundary, keepFromIndex)
-        var currentSize = turns.size
-        var i = 0
-        while (currentSize > maxTurns && i < newestProtected) {
-            i++
-            currentSize--
-            while (i < newestProtected && !(turns[i].role == TurnRole.USER && turns[i].isUserTurnBoundary)) {
+        val lastBoundary = turns.indexOfLast { it.role == TurnRole.USER && it.isUserTurnBoundary }
+        if (lastBoundary > 0) {
+            val newestProtected = minOf(lastBoundary, keepFromIndex)
+            var currentSize = turns.size
+            var i = 0
+            while (currentSize > maxTurns && i < newestProtected) {
                 i++
                 currentSize--
+                while (i < newestProtected && !(turns[i].role == TurnRole.USER && turns[i].isUserTurnBoundary)) {
+                    i++
+                    currentSize--
+                }
+            }
+            if (i > 0 && i < turns.size) return turns.subList(i, turns.size)
+        }
+        // Single-turn autonomous session: preserve initial USER prompt (turns[0]) and drop oldest MODEL+USER pairs.
+        if (turns.firstOrNull()?.role == TurnRole.USER && turns.size >= 4) {
+            var dropFrom = 1
+            var remaining = turns.size
+            val limit = minOf(turns.size - 1, keepFromIndex)
+            while (remaining > maxTurns && dropFrom + 2 < limit) {
+                dropFrom++
+                remaining--
+                while (dropFrom < limit && turns[dropFrom].role != TurnRole.MODEL) {
+                    dropFrom++
+                    remaining--
+                }
+            }
+            if (dropFrom > 1 && dropFrom < turns.size && turns[dropFrom].role == TurnRole.MODEL) {
+                return listOf(turns.first()) + turns.subList(dropFrom, turns.size)
             }
         }
-        return if (i > 0 && i < turns.size) turns.subList(i, turns.size) else turns
+        return turns
+    }
+
+    /**
+     * Emergency shrinkage when turns are too few to drop (e.g., 1 giant tool output or huge prompt on small ctx
+     * window).
+     */
+    fun shrinkOversizedParts(turns: List<HistoryTurn>, maxChars: Int = 6_000): List<HistoryTurn>? {
+        var modified = false
+        val shrunk =
+            turns.map { turn ->
+                val newParts =
+                    turn.parts.map { part ->
+                        when (part) {
+                            is HistoryPart.FunctionResponse ->
+                                if (part.responseText.length > maxChars) {
+                                    modified = true
+                                    part.copy(responseText = truncateMiddle(part.responseText, maxChars))
+                                } else part
+
+                            is HistoryPart.Text ->
+                                if (part.text.length > maxChars * 2) {
+                                    modified = true
+                                    part.copy(text = truncateMiddle(part.text, maxChars * 2))
+                                } else part
+
+                            else -> part
+                        }
+                    }
+                turn.copy(parts = newParts)
+            }
+        return if (modified) shrunk else null
+    }
+
+    private fun truncateMiddle(raw: String, maxChars: Int): String {
+        val head = raw.take(maxChars / 2)
+        val tail = raw.takeLast((maxChars / 3).coerceAtMost(2_000).coerceAtLeast(100))
+        val omitted = (raw.length - head.length - tail.length).coerceAtLeast(0)
+        return "$head\n...[truncated $omitted chars due to model context limit]...\n$tail"
     }
 }

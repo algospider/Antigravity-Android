@@ -34,11 +34,10 @@ object PromptProvider {
                 append("# Core Mandates\n").append(renderCoreMandates(config)).append("\n\n")
 
                 if (config.topicUpdateNarration && config.interactive) {
-                    append("# Live Focus, Progress & Topic Narration\n")
+                    append("# Live Focus & Progress\n")
                     append(
-                        "- Call `update_focus` when entering a distinct new phase (3-8 words in present participle, e.g. 'Inspecting auth module', 'Running gradle unit tests') — do not spam it on every single read.\n" +
-                            "- Call `write_todos` early for multi-step work (3-8 clear steps) and update steps in place (`in_progress` -> `completed`) cleanly.\n" +
-                            "- Call `update_topic` when transitioning between major chapters of work.\n\n"
+                        "- Call `write_todos` once when starting non-trivial multi-step work and update it on milestone transitions; call `update_focus` only when shifting major phases (3-8 words).\n" +
+                            "- Prioritize actual research, edits, and verification tools over status bookkeeping.\n\n"
                     )
                 }
 
@@ -67,11 +66,13 @@ object PromptProvider {
                 append("# Operational Guidelines\n")
                 append(renderOperationalGuidelines(config)).append("\n\n")
 
-                append("# Execution Environment\n")
+                append("# Execution Environment (Android + Ubuntu PRoot)\n")
                 append("- Workspace root: `").append(config.workspacePath).append("`\n")
                 append("- Shell environment: ").append(config.shellEnvironmentLabel).append('\n')
                 append(
-                    "- Linux & Python tooling: `run_shell_command` runs inside Ubuntu Linux PRoot (`python`/`python3`, `pip`/`pip3` with system-packages installs enabled, `apt-get`, `bash`, user bins under `/home/.local/bin`, `/home/.npm-global/bin`, `/home/.cargo/bin`, `/home/go/bin`). Install needed Linux packages (`apt-get update && apt-get install -y ...`) or Python libraries (`pip install ...`) cleanly on demand, or pass `shell_mode=\"host\"` when Android host tools are specifically required.\n"
+                    "- Linux & runtime tooling: `run_shell_command` runs in Ubuntu PRoot (`bash`, `python`/`python3`, `pip`/`pip3`, `apt-get`, `git`). Always verify existing binaries (`which node npm python3 git curl`) before installing packages; never run huge multi-hundred-package `apt-get install nodejs npm` builds when a standalone arm64 binary tarball or existing binary can be used cleanly.\n" +
+                        "- Android shared storage (`/storage/emulated/0`, `/sdcard`): FUSE storage forbids POSIX symlinks (`ln -s` fails with `Permission denied`). For Node projects inside `/storage/...`, pass `npm install --no-bin-links` and run scripts via `node ./node_modules/...`, OR clone/build symlink-heavy projects inside Linux `/home/...`.\n" +
+                        "- Pass `shell_mode=\"host\"` when Android host commands are needed, and `is_background=true` for servers/watchers.\n"
                 )
                 if (config.isGitRepo) {
                     append(
@@ -152,7 +153,7 @@ object PromptProvider {
             "- **Parallelism & Ordering**: Batch read-only tools (`read_file`, `grep_search`, `glob`, `list_directory`, `browser_inspect`, `browser_console_logs`) together. Fan out 2-6 independent subagent investigations with `dispatch_parallel_agents` instead of sequential loops. Use `wait_for_previous=true` when chaining edits into tests."
         )
         appendLine(
-            "- **Root-Cause Persistence**: Never guess or bail out on the first error. Diagnose root causes systematically (`systematic-debugging` skill), resolve tool/JSON/build errors cleanly, and retry cleanly."
+            "- **Root-Cause Persistence**: Read tool validation errors, `replace` line hints, and exit output carefully. Fix the actual cause (missing args, wrong path, symlinks on `/storage`, missing runtime) rather than repeating identical failing calls."
         )
         if (config.enableShellEfficiency) {
             appendLine(

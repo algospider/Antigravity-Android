@@ -5,7 +5,6 @@ import dev.algospider.agent.kernel.context.HistoryTurn
 import dev.algospider.agent.kernel.context.TurnRole
 import dev.algospider.agent.kernel.core.GeminiChat
 import dev.algospider.agent.kernel.core.GeminiEvent
-import dev.algospider.agent.kernel.fs.FileObservationTracker
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEvaluationRequest
 import dev.algospider.agent.kernel.policy.ToolKind
@@ -116,7 +115,7 @@ class LocalAgentExecutor(
             parentContext.copy(
                 messageBus = derivedBus,
                 isSubagent = true,
-                fileObservationTracker = FileObservationTracker(),
+                fileObservationTracker = parentContext.fileObservationTracker.forkSnapshot(),
             )
 
         // Active elapsed clock that pauses cleanly during user confirmations.

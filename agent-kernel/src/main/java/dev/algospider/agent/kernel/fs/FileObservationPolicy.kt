@@ -77,6 +77,24 @@ class FileObservationTracker {
         return null
     }
 
+    fun refreshObservedFiles() {
+        for (key in observed.keys.toList()) {
+            val file = File(key)
+            observed[key] =
+                if (file.exists() && file.isFile) {
+                    FileObservation.Present(computeVersion(file))
+                } else {
+                    FileObservation.Absent
+                }
+        }
+    }
+
+    fun forkSnapshot(): FileObservationTracker {
+        val copy = FileObservationTracker()
+        copy.observed.putAll(observed)
+        return copy
+    }
+
     fun clear() {
         observed.clear()
     }
