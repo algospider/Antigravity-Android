@@ -102,6 +102,7 @@ class GeminiClient(
     private val autoCompressThresholdRatio: Float = 0.55f,
     private val enableNextSpeakerCheck: Boolean = true,
     private val enableLoopDetection: Boolean = true,
+    private val enableVerificationGate: Boolean = true,
 ) {
     private var approvedPlanPath: String? = null
     private var totalUsage = TokenUsage()
@@ -247,6 +248,8 @@ class GeminiClient(
             var tokenContinuations = 0
             var untrustedTainted = toolContext.untrustedContextTainted
             val accumulatedFinalText = StringBuilder()
+            val unverifiedModifiedPaths = LinkedHashSet<String>()
+            var verificationNudgeSent = false
 
             while (stepCount < maxSessionTurns) {
                 stepCount++
@@ -394,6 +397,48 @@ class GeminiClient(
                         continue
                     }
 
+                    // Post-edit self-verification gate: nudge once if code/web/build files changed without
+                    // verification.
+                    if (
+                        enableVerificationGate &&
+                            !verificationNudgeSent &&
+                            unverifiedModifiedPaths.isNotEmpty() &&
+                            stepCount < maxSessionTurns - 1 &&
+                            toolContext.messageBus.turnOrigin == TurnOrigin.USER &&
+                            activeMode != dev.antigravity.mobile.kernel.policy.ApprovalMode.PLAN &&
+                            invalidStreamMsg == null
+                    ) {
+                        verificationNudgeSent = true
+                        val editedPreview = unverifiedModifiedPaths.take(6).joinToString(", ") { "`$it`" }
+                        val hasWebUi =
+                            unverifiedModifiedPaths.any { p ->
+                                p.endsWith(".html", true) ||
+                                    p.endsWith(".htm", true) ||
+                                    p.endsWith(".css", true) ||
+                                    p.endsWith(".js", true) ||
+                                    p.endsWith(".tsx", true) ||
+                                    p.endsWith(".jsx", true)
+                            }
+                        val browserHint =
+                            if (hasWebUi) {
+                                " Also verify the live rendered UI with `browser_open`, `browser_inspect`, and `browser_console_logs` (confirming zero runtime/console errors)."
+                            } else {
+                                ""
+                            }
+                        send(ClientTurnEvent.NextSpeakerContinue("Verifying modified files before completing"))
+                        nextInputTurn =
+                            HistoryTurn(
+                                role = TurnRole.USER,
+                                parts =
+                                    listOf(
+                                        HistoryPart.Text(
+                                            "Verification gate: you modified $editedPreview without running verification afterward. Run the appropriate build, unit test, or execution check now (`run_shell_command`)$browserHint, confirm observed output, and then provide your final grounded report."
+                                        )
+                                    ),
+                            )
+                        continue
+                    }
+
                     // Check NextSpeakerChecker if model finished unexpectedly or incomplete while todos remain.
                     if (enableNextSpeakerCheck && stepCount < maxSessionTurns - 1 && invalidStreamMsg == null) {
                         val speakerRes =
@@ -429,9 +474,19 @@ class GeminiClient(
                         }
                     }
 
-                // Propagate untrusted context taint when external/web/remote results arrive.
+                // Propagate untrusted context taint and update post-edit verification tracker.
                 if (outcomes.any { it.result.llmContent.contains("<untrusted_context") }) {
                     untrustedTainted = true
+                }
+                for (outcome in outcomes) {
+                    if (!outcome.result.isError && isVerificationOutcome(outcome.toolName, outcome.argsJson)) {
+                        unverifiedModifiedPaths.clear()
+                    }
+                    if (!outcome.result.isError && outcome.result.modifiedFiles.isNotEmpty()) {
+                        outcome.result.modifiedFiles.filter(::isVerifiableCodePath).forEach {
+                            unverifiedModifiedPaths.add(it)
+                        }
+                    }
                 }
 
                 var loopRecoveryText: String? = null
@@ -551,5 +606,69 @@ class GeminiClient(
         }
     }
 
+    private fun isVerificationOutcome(toolName: String, argsJson: String): Boolean =
+        when (toolName) {
+            "run_shell_command",
+            "browser_inspect",
+            "browser_console_logs",
+            "browser_eval" -> true
+            "delegate_to_agent",
+            "dispatch_parallel_agents" ->
+                argsJson.contains("verifier", ignoreCase = true) ||
+                    argsJson.contains("browser_qa", ignoreCase = true) ||
+                    argsJson.contains("reviewer", ignoreCase = true)
+            else -> false
+        }
+
+    private fun isVerifiableCodePath(path: String): Boolean {
+        val norm = path.replace('\\', '/').lowercase()
+        if (
+            norm.contains("/plans/") ||
+                norm.startsWith("plans/") ||
+                norm.contains("/.agent/") ||
+                norm.contains("/.gemini/")
+        ) {
+            return false
+        }
+        val fileName = norm.substringAfterLast('/')
+        if (fileName in setOf("makefile", "dockerfile", "cmakelists.txt", "gradlew")) return true
+        val ext = fileName.substringAfterLast('.', "")
+        return ext in VERIFIABLE_EXTENSIONS
+    }
+
     private class LoopDetectedAbort(message: String, val recoverable: Boolean) : RuntimeException(message)
+
+    companion object {
+        private val VERIFIABLE_EXTENSIONS =
+            setOf(
+                "kt",
+                "kts",
+                "java",
+                "py",
+                "js",
+                "jsx",
+                "mjs",
+                "cjs",
+                "ts",
+                "tsx",
+                "html",
+                "htm",
+                "css",
+                "scss",
+                "rs",
+                "go",
+                "c",
+                "cpp",
+                "cc",
+                "h",
+                "hpp",
+                "sh",
+                "bash",
+                "xml",
+                "gradle",
+                "toml",
+                "yaml",
+                "yml",
+            )
+    }
 }

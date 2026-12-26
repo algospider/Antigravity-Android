@@ -275,6 +275,47 @@ class UpdateTopicTool : DeclarativeTool {
     }
 }
 
+class UpdateFocusTool : DeclarativeTool {
+    override val name = "update_focus"
+    override val displayName = "Update Focus"
+    override val kind = ToolKind.THINK
+    override val isParallelizable = true
+    override val description =
+        "Updates the concise live status label (3-8 words in present participle, e.g. 'Inspecting provider URL normalization' or 'Running module unit tests')."
+
+    override fun schema(): InputSchema =
+        schemaObj(required = listOf("focus")) {
+            strProp("focus", "Concise present-participle status phrase (3-8 words).")
+        }
+
+    override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
+        val focus = args.str("focus")?.trim().orEmpty().take(72)
+        return object : ToolInvocation {
+            override val toolName = name
+            override val displayName = this@UpdateFocusTool.displayName
+            override val kind = this@UpdateFocusTool.kind
+            override val argsJson = args.toString()
+            override val isParallelizable = true
+            override val waitForPrevious = false
+
+            override fun getDisplayTitle() = focus.ifBlank { "Update focus" }
+
+            override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
+
+            override suspend fun execute(
+                modifiedPayload: String?,
+                targetApprovalMode: ApprovalMode?,
+                onLiveOutput: suspend (String) -> Unit,
+            ): ToolExecutionResult {
+                if (focus.isNotBlank()) {
+                    context.onFocusChanged(focus)
+                }
+                return ToolExecutionResult("Focus updated: ${focus.ifBlank { "(empty)" }}")
+            }
+        }
+    }
+}
+
 class AskUserTool : DeclarativeTool {
     override val name = "ask_user"
     override val displayName = "Ask User"

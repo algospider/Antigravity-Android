@@ -5,6 +5,7 @@ import dev.antigravity.mobile.kernel.context.HistoryTurn
 import dev.antigravity.mobile.kernel.context.TurnRole
 import dev.antigravity.mobile.kernel.core.GeminiChat
 import dev.antigravity.mobile.kernel.core.GeminiEvent
+import dev.antigravity.mobile.kernel.fs.FileObservationTracker
 import dev.antigravity.mobile.kernel.policy.ApprovalMode
 import dev.antigravity.mobile.kernel.policy.PolicyEvaluationRequest
 import dev.antigravity.mobile.kernel.policy.ToolKind
@@ -24,6 +25,7 @@ import dev.antigravity.mobile.kernel.tools.strProp
 import dev.antigravity.mobile.llm.models.InputSchema
 import dev.antigravity.mobile.llm.providers.Provider
 import dev.antigravity.mobile.llm.providers.ProviderSetting
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.JsonObject
@@ -94,28 +96,36 @@ class LocalAgentExecutor(
         prompt: String,
         parentContext: ToolExecutionContext,
     ): SubagentOutcome {
+        val instanceId = "${definition.name}_${UUID.randomUUID().toString().take(8)}"
+        val blockedForSubagent = setOf("delegate_to_agent", "dispatch_parallel_agents")
         val allowSet =
-            definition.allowedTools.takeIf { it.isNotEmpty() }?.plus("complete_task")
-                ?: parentToolRegistry.getAllToolNames().filter { it != "delegate_to_agent" }.toSet() + "complete_task"
+            definition.allowedTools.takeIf { it.isNotEmpty() }?.minus(blockedForSubagent)?.plus("complete_task")
+                ?: parentToolRegistry.getAllToolNames().filter { it !in blockedForSubagent }.toSet() + "complete_task"
 
         val derivedBus = parentContext.messageBus.derive(definition.name, allowSet)
         val childRegistry = ToolRegistry()
         for (name in parentToolRegistry.getAllToolNames()) {
-            if (name == "delegate_to_agent" || name !in allowSet) continue
+            if (name in blockedForSubagent || name !in allowSet) continue
             parentToolRegistry.getTool(name)?.let { childRegistry.register(it) }
         }
 
         var submittedReport: String? = null
         childRegistry.register(CompleteTaskTool { report -> submittedReport = report })
 
-        val childContext = parentContext.copy(messageBus = derivedBus, isSubagent = true)
+        val childContext =
+            parentContext.copy(
+                messageBus = derivedBus,
+                isSubagent = true,
+                fileObservationTracker = FileObservationTracker(),
+            )
 
         // Active elapsed clock that pauses cleanly during user confirmations.
         val activeElapsedMs = AtomicLong(0L)
         val waitingForUser = AtomicBoolean(false)
         val maxTimeMs = definition.maxTimeMinutes.toLong().coerceAtLeast(1L) * 60_000L
 
-        val chat = GeminiChat(providerResolver = providerResolver, modelRouter = modelRouter)
+        val routedRouter = modelRouter.forSubagentOverride(definition.modelOverride)
+        val chat = GeminiChat(providerResolver = providerResolver, modelRouter = routedRouter)
         val approvalMode = parentContext.policyEngine.approvalMode
         chat.systemInstruction = buildString {
             appendLine(definition.systemPrompt)
@@ -139,14 +149,19 @@ class LocalAgentExecutor(
         var tokenContinuations = 0
 
         parentContext.onSubagentEvent(
-            SubagentLiveEvent(definition.name, "Started (${definition.maxTurns} max turns)", prompt.take(120))
+            SubagentLiveEvent(
+                definition.name,
+                "Started (${definition.maxTurns} max turns)",
+                prompt.take(120),
+                instanceId = instanceId,
+            )
         )
 
         while (turns < definition.maxTurns && activeElapsedMs.get() < maxTimeMs && submittedReport == null) {
             turns++
             val turnStart = System.currentTimeMillis()
             val pendingCalls = mutableListOf<PendingToolCall>()
-            val promptId = "${definition.name}_$turns"
+            val promptId = "${instanceId}_$turns"
             var invalidStream = false
             var finishReason: String? = null
 
@@ -208,6 +223,7 @@ class LocalAgentExecutor(
                     definition.name,
                     "Turn $turns/${definition.maxTurns}",
                     pendingCalls.joinToString(", ") { it.toolName },
+                    instanceId = instanceId,
                 )
             )
 
@@ -221,6 +237,7 @@ class LocalAgentExecutor(
                                     definition.name,
                                     "Turn $turns: ${schedEv.displayTitle}",
                                     schedEv.summary,
+                                    instanceId = instanceId,
                                 )
                             )
                         is dev.antigravity.mobile.kernel.scheduler.SchedulerEvent.LiveOutput ->
@@ -229,6 +246,7 @@ class LocalAgentExecutor(
                                     definition.name,
                                     "Turn $turns: ${schedEv.toolName}",
                                     schedEv.chunk.takeLast(140),
+                                    instanceId = instanceId,
                                 )
                             )
                     }
@@ -293,13 +311,12 @@ class LocalAgentExecutor(
                 )
             val graceCalls = mutableListOf<PendingToolCall>()
             runCatching {
-                chat
-                    .sendMessageStream("${definition.name}_grace", gracePrompt, approvalMode, maxAttempts = 1)
-                    .collect { ev ->
-                        if (ev is GeminiEvent.ToolCallRequest) graceCalls.addAll(ev.calls)
-                        if (ev is GeminiEvent.Finished && ev.assistantText.isNotBlank())
-                            lastAssistantText = ev.assistantText
-                    }
+                chat.sendMessageStream("${instanceId}_grace", gracePrompt, approvalMode, maxAttempts = 1).collect { ev
+                    ->
+                    if (ev is GeminiEvent.ToolCallRequest) graceCalls.addAll(ev.calls)
+                    if (ev is GeminiEvent.Finished && ev.assistantText.isNotBlank())
+                        lastAssistantText = ev.assistantText
+                }
                 val completeOnly = graceCalls.filter { it.toolName == "complete_task" }
                 if (completeOnly.isNotEmpty()) {
                     scheduler.scheduleAll(completeOnly, childContext, parentContext.untrustedContextTainted) {}
@@ -315,7 +332,13 @@ class LocalAgentExecutor(
                 else -> TerminateMode.MAX_TURNS
             }
         parentContext.onSubagentEvent(
-            SubagentLiveEvent(definition.name, "Completed ($mode)", finalReport.take(140), isTerminal = true)
+            SubagentLiveEvent(
+                definition.name,
+                "Completed ($mode)",
+                finalReport.take(140),
+                isTerminal = true,
+                instanceId = instanceId,
+            )
         )
         return SubagentOutcome(terminateMode = mode, reportText = finalReport, turnsExecuted = turns)
     }

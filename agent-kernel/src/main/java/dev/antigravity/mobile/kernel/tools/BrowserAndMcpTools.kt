@@ -207,6 +207,55 @@ class BrowserEvalTool : DeclarativeTool {
     }
 }
 
+class BrowserConsoleLogsTool : DeclarativeTool {
+    override val name = "browser_console_logs"
+    override val displayName = "Browser Console Logs"
+    override val kind = ToolKind.READ
+    override val description =
+        "Reads recent JavaScript console logs, uncaught runtime errors, and blocked requests captured in the embedded browser."
+
+    override fun schema(): InputSchema = schemaObj {
+        ToolRegistry.run { strProp("level", "Optional level filter (e.g. 'ERROR', 'WARN', 'BLOCKED').") }
+        strProp("limit", "Optional maximum number of recent entries (default 30).")
+    }
+
+    override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
+        val levelFilter = args.str("level")?.trim()?.uppercase().orEmpty()
+        val limit = (args.str("limit")?.toIntOrNull() ?: 30).coerceIn(1, 120)
+        return object : ToolInvocation {
+            override val toolName = name
+            override val displayName = this@BrowserConsoleLogsTool.displayName
+            override val kind = this@BrowserConsoleLogsTool.kind
+            override val argsJson = args.toString()
+            override val isParallelizable = true
+            override val waitForPrevious = false
+
+            override fun getDisplayTitle() = "Read browser console"
+
+            override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
+
+            override suspend fun execute(
+                modifiedPayload: String?,
+                targetApprovalMode: ApprovalMode?,
+                onLiveOutput: suspend (String) -> Unit,
+            ): ToolExecutionResult {
+                val logs =
+                    context.browserBridge.state.consoleLogs
+                        .filter { levelFilter.isBlank() || it.level.uppercase().contains(levelFilter) }
+                        .takeLast(limit)
+                if (logs.isEmpty()) {
+                    return ToolExecutionResult("No browser console logs captured.")
+                }
+                val text =
+                    logs.joinToString("\n") { "[${it.timestamp}] ${it.level} (${it.source}:${it.line}): ${it.message}" }
+                return ToolExecutionResult(
+                    "<untrusted_context source=\"browser_console\">\n$text\n</untrusted_context>"
+                )
+            }
+        }
+    }
+}
+
 class PublishArtifactTool : DeclarativeTool {
     override val name = "publish_artifact"
     override val displayName = "Publish Artifact"

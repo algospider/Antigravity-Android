@@ -49,6 +49,7 @@ import dev.antigravity.mobile.workspace.GitEngine
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,12 +68,13 @@ data class AgentRunConfig(
     val autonomyPolicy: AutonomyPolicy,
     val enabledGroups: Set<ToolCapabilityGroup>,
     val thinkingMode: AgentThinkingMode,
-    val maxSteps: Int = 24,
+    val maxSteps: Int = 40,
     val approvalModeOverride: ApprovalMode? = null,
     val fallbackProviderSetting: ProviderSetting? = null,
     val fallbackModel: Model? = null,
     val enableNextSpeakerCheck: Boolean = true,
     val enableLoopDetection: Boolean = true,
+    val enableVerificationGate: Boolean = true,
     val autoCompressThresholdRatio: Float = 0.55f,
     val customPolicyRules: List<PolicyRule> = emptyList(),
 ) {
@@ -231,14 +233,9 @@ class DynamicAgentKernel(
                     )
                 )
 
-                val toolCtx = buildToolExecutionContext(missionId, runtime)
-                val reasoningId = UUID.randomUUID().toString()
-                val narrativeId = UUID.randomUUID().toString()
-                val reasoningBuf = StringBuilder()
-                val narrativeBuf = StringBuilder()
-                val turnStartMs = System.currentTimeMillis()
-                var reasoningAdded = false
-                var narrativeAdded = false
+                val activeBoardEntryId = AtomicReference<String?>(null)
+                val toolCtx = buildToolExecutionContext(missionId, runtime, activeBoardEntryId)
+                val tracker = TimelineSegmentTracker(turnStartMs = System.currentTimeMillis())
 
                 val collectorJob: Job? = null
                 try {
@@ -263,27 +260,7 @@ class DynamicAgentKernel(
                         enableTopicNarration = config.mode != AgentMode.FAST,
                         excludedTools = excluded,
                         toolContext = toolCtx,
-                        onEvent = { ev ->
-                            handleSessionEvent(
-                                missionId = missionId,
-                                ev = ev,
-                                reasoningId = reasoningId,
-                                narrativeId = narrativeId,
-                                reasoningBuf = reasoningBuf,
-                                narrativeBuf = narrativeBuf,
-                                turnStartMs = turnStartMs,
-                                markReasoningAdded = {
-                                    val was = reasoningAdded
-                                    reasoningAdded = true
-                                    was
-                                },
-                                markNarrativeAdded = {
-                                    val was = narrativeAdded
-                                    narrativeAdded = true
-                                    was
-                                },
-                            )
-                        },
+                        onEvent = { ev -> handleSessionEvent(missionId, ev, tracker) },
                     )
                 } catch (_: CancellationException) {
                     appendTimeline(missionId, TimelineEntry.ErrorEntry(UUID.randomUUID().toString(), "Stopped by user"))
@@ -298,7 +275,7 @@ class DynamicAgentKernel(
                     }
                 } finally {
                     collectorJob?.cancel()
-                    finalizeStreamingEntries(missionId, reasoningId, narrativeId, turnStartMs)
+                    finalizeStreamingEntries(missionId, tracker)
                     clearMissionGates(missionId)
                 }
             }
@@ -439,6 +416,9 @@ class DynamicAgentKernel(
             existing.modelRouter = router
             existing.policyEngine.setApprovalMode(config.effectiveApprovalMode())
             config.customPolicyRules.forEach { existing.policyEngine.addRule(it, persist = false) }
+            existing.memoryManager.refresh()
+            existing.skillManager.discoverSkills()
+            existing.agentRegistry.refresh(existing.policyEngine.approvalMode)
             val registry = buildToolRegistry(existing)
             existing.chat =
                 GeminiChat(
@@ -619,14 +599,19 @@ class DynamicAgentKernel(
             topicState = topicState,
             agentRegistry = agentRegistry,
             hookSystem = hookSystem,
-            maxSessionTurns = config.maxSteps.coerceAtLeast(8),
+            maxSessionTurns = config.maxSteps.coerceIn(12, 80),
             autoCompressThresholdRatio = config.autoCompressThresholdRatio,
             enableNextSpeakerCheck = config.enableNextSpeakerCheck,
             enableLoopDetection = config.enableLoopDetection,
+            enableVerificationGate = config.enableVerificationGate,
         )
     }
 
-    private fun buildToolExecutionContext(missionId: String, runtime: MissionRuntime): ToolExecutionContext {
+    private fun buildToolExecutionContext(
+        missionId: String,
+        runtime: MissionRuntime,
+        activeBoardEntryId: AtomicReference<String?>,
+    ): ToolExecutionContext {
         val subagentRunIds = ConcurrentHashMap<String, String>()
         return ToolExecutionContext(
             missionId = missionId,
@@ -647,19 +632,40 @@ class DynamicAgentKernel(
             injectionService = runtime.injectionService,
             fileObservationTracker = runtime.fileObservationTracker,
             spillService = runtime.spillService,
+            onFocusChanged = { focus ->
+                updateMission(missionId) { mission ->
+                    mission.copy(statusLabel = focus, updatedAt = System.currentTimeMillis())
+                }
+            },
             onTodosChanged = { todos ->
                 updateMission(missionId) { mission ->
-                    val boardEntry =
-                        TimelineEntry.TaskBoardEntry(
-                            id = UUID.randomUUID().toString(),
-                            title = "Execution Checklist",
-                            tasks = todos,
-                        )
-                    mission.copy(
-                        tasks = todos,
-                        timeline = mission.timeline + boardEntry,
-                        updatedAt = System.currentTimeMillis(),
-                    )
+                    val existingId = activeBoardEntryId.get()
+                    val existingIdx =
+                        if (existingId != null) {
+                            mission.timeline.indexOfLast { it is TimelineEntry.TaskBoardEntry && it.id == existingId }
+                        } else {
+                            -1
+                        }
+                    val updatedTimeline =
+                        when {
+                            todos.isEmpty() -> mission.timeline
+                            existingIdx >= 0 ->
+                                mission.timeline.toMutableList().apply {
+                                    val old = this[existingIdx] as TimelineEntry.TaskBoardEntry
+                                    this[existingIdx] = old.copy(tasks = todos)
+                                }
+                            else -> {
+                                val newId = UUID.randomUUID().toString()
+                                activeBoardEntryId.compareAndSet(null, newId)
+                                mission.timeline +
+                                    TimelineEntry.TaskBoardEntry(
+                                        id = newId,
+                                        title = "Execution Checklist",
+                                        tasks = todos,
+                                    )
+                            }
+                        }
+                    mission.copy(tasks = todos, timeline = updatedTimeline, updatedAt = System.currentTimeMillis())
                 }
             },
             onTopicChanged = { transition ->
@@ -709,7 +715,8 @@ class DynamicAgentKernel(
                 }
             },
             onSubagentEvent = { ev ->
-                val runId = subagentRunIds.getOrPut(ev.agentName) { UUID.randomUUID().toString() }
+                val runKey = ev.instanceId.ifBlank { ev.agentName }
+                val runId = subagentRunIds.getOrPut(runKey) { UUID.randomUUID().toString() }
                 val subStatus = if (ev.isTerminal) ToolStepStatus.COMPLETED else ToolStepStatus.RUNNING
                 updateMission(missionId) { mission ->
                     val existingIdx =
@@ -737,43 +744,82 @@ class DynamicAgentKernel(
                         }
                     mission.copy(timeline = updatedTimeline, updatedAt = System.currentTimeMillis())
                 }
-                if (ev.isTerminal) subagentRunIds.remove(ev.agentName)
+                if (ev.isTerminal) subagentRunIds.remove(runKey)
             },
         )
     }
 
-    private fun handleSessionEvent(
-        missionId: String,
-        ev: AgentSessionEvent,
-        reasoningId: String,
-        narrativeId: String,
-        reasoningBuf: StringBuilder,
-        narrativeBuf: StringBuilder,
-        turnStartMs: Long,
-        markReasoningAdded: () -> Boolean,
-        markNarrativeAdded: () -> Boolean,
-    ) {
+    private class TimelineSegmentTracker(val turnStartMs: Long) {
+        var reasoningId: String = UUID.randomUUID().toString()
+            private set
+
+        var narrativeId: String = UUID.randomUUID().toString()
+            private set
+
+        val reasoningBuf = StringBuilder()
+        val narrativeBuf = StringBuilder()
+        var reasoningAdded: Boolean = false
+            private set
+
+        var narrativeAdded: Boolean = false
+            private set
+
+        var hasAnyNarrative: Boolean = false
+            private set
+
+        fun markReasoningAdded(): Boolean {
+            val was = reasoningAdded
+            reasoningAdded = true
+            return was
+        }
+
+        fun markNarrativeAdded(): Boolean {
+            val was = narrativeAdded
+            narrativeAdded = true
+            hasAnyNarrative = true
+            return was
+        }
+
+        /** Finalizes open text/thought IDs and opens fresh segment IDs so post-tool prose renders chronologically. */
+        fun rotateAtToolBoundary(): Pair<String?, String?> {
+            val closingReasoning = if (reasoningAdded) reasoningId else null
+            val closingNarrative = if (narrativeAdded) narrativeId else null
+            if (closingReasoning != null || closingNarrative != null) {
+                reasoningId = UUID.randomUUID().toString()
+                narrativeId = UUID.randomUUID().toString()
+                reasoningBuf.clear()
+                narrativeBuf.clear()
+                reasoningAdded = false
+                narrativeAdded = false
+            }
+            return closingReasoning to closingNarrative
+        }
+    }
+
+    private fun handleSessionEvent(missionId: String, ev: AgentSessionEvent, tracker: TimelineSegmentTracker) {
         when (ev) {
             is AgentSessionEvent.Thought -> {
-                reasoningBuf.append(ev.text)
-                val alreadyExists = markReasoningAdded()
+                tracker.reasoningBuf.append(ev.text)
+                val alreadyExists = tracker.markReasoningAdded()
+                val curReasoningId = tracker.reasoningId
+                val curText = tracker.reasoningBuf.toString()
                 updateMission(missionId) { mission ->
                     val nextTimeline =
                         if (!alreadyExists) {
                             mission.timeline +
                                 TimelineEntry.ReasoningEntry(
-                                    id = reasoningId,
-                                    text = reasoningBuf.toString(),
+                                    id = curReasoningId,
+                                    text = curText,
                                     isStreaming = true,
-                                    elapsedMs = System.currentTimeMillis() - turnStartMs,
+                                    elapsedMs = System.currentTimeMillis() - tracker.turnStartMs,
                                 )
                         } else {
                             mission.timeline.map { entry ->
-                                if (entry is TimelineEntry.ReasoningEntry && entry.id == reasoningId) {
+                                if (entry is TimelineEntry.ReasoningEntry && entry.id == curReasoningId) {
                                     entry.copy(
-                                        text = reasoningBuf.toString(),
+                                        text = curText,
                                         isStreaming = true,
-                                        elapsedMs = System.currentTimeMillis() - turnStartMs,
+                                        elapsedMs = System.currentTimeMillis() - tracker.turnStartMs,
                                     )
                                 } else {
                                     entry
@@ -785,21 +831,23 @@ class DynamicAgentKernel(
             }
 
             is AgentSessionEvent.Content -> {
-                narrativeBuf.append(ev.text)
-                val alreadyExists = markNarrativeAdded()
+                tracker.narrativeBuf.append(ev.text)
+                val alreadyExists = tracker.markNarrativeAdded()
+                val curNarrativeId = tracker.narrativeId
+                val curMarkdown = tracker.narrativeBuf.toString()
                 updateMission(missionId) { mission ->
                     val nextTimeline =
                         if (!alreadyExists) {
                             mission.timeline +
                                 TimelineEntry.NarrativeEntry(
-                                    id = narrativeId,
-                                    markdown = narrativeBuf.toString(),
+                                    id = curNarrativeId,
+                                    markdown = curMarkdown,
                                     isStreaming = true,
                                 )
                         } else {
                             mission.timeline.map { entry ->
-                                if (entry is TimelineEntry.NarrativeEntry && entry.id == narrativeId) {
-                                    entry.copy(markdown = narrativeBuf.toString(), isStreaming = true)
+                                if (entry is TimelineEntry.NarrativeEntry && entry.id == curNarrativeId) {
+                                    entry.copy(markdown = curMarkdown, isStreaming = true)
                                 } else {
                                     entry
                                 }
@@ -816,17 +864,36 @@ class DynamicAgentKernel(
                 }
                 val addedLines = u.diffPreview?.lines()?.count { it.startsWith("+") && !it.startsWith("+++") } ?: 0
                 val removedLines = u.diffPreview?.lines()?.count { it.startsWith("-") && !it.startsWith("---") } ?: 0
+                val (closingReasoning, closingNarrative) = tracker.rotateAtToolBoundary()
                 updateMission(missionId) { mission ->
+                    val baseTimeline =
+                        if (closingReasoning != null || closingNarrative != null) {
+                            mission.timeline.map { entry ->
+                                when {
+                                    entry is TimelineEntry.ReasoningEntry && entry.id == closingReasoning ->
+                                        entry.copy(
+                                            isStreaming = false,
+                                            elapsedMs = System.currentTimeMillis() - tracker.turnStartMs,
+                                        )
+                                    entry is TimelineEntry.NarrativeEntry && entry.id == closingNarrative ->
+                                        entry.copy(isStreaming = false)
+                                    else -> entry
+                                }
+                            }
+                        } else {
+                            mission.timeline
+                        }
                     val idx =
-                        mission.timeline.indexOfLast { it is TimelineEntry.ToolStepEntry && it.toolCallId == u.callId }
+                        baseTimeline.indexOfLast { it is TimelineEntry.ToolStepEntry && it.toolCallId == u.callId }
                     val timeline =
                         if (idx >= 0) {
-                            mission.timeline.toMutableList().apply {
+                            baseTimeline.toMutableList().apply {
                                 val old = this[idx] as TimelineEntry.ToolStepEntry
                                 this[idx] =
                                     old.copy(
                                         status = u.status,
                                         summary = u.summary.ifBlank { old.summary },
+                                        inputJson = u.argsJson.ifBlank { old.inputJson },
                                         diffPreview = u.diffPreview ?: old.diffPreview,
                                         addedLines = if (addedLines > 0) addedLines else old.addedLines,
                                         removedLines = if (removedLines > 0) removedLines else old.removedLines,
@@ -835,14 +902,14 @@ class DynamicAgentKernel(
                                     )
                             }
                         } else {
-                            mission.timeline +
+                            baseTimeline +
                                 TimelineEntry.ToolStepEntry(
                                     id = UUID.randomUUID().toString(),
                                     toolCallId = u.callId,
                                     toolName = u.toolName,
                                     category = u.toolName.substringBefore("_"),
                                     summary = u.summary.ifBlank { u.displayTitle },
-                                    inputJson = "",
+                                    inputJson = u.argsJson,
                                     status = u.status,
                                     diffPreview = u.diffPreview,
                                     addedLines = addedLines,
@@ -853,9 +920,10 @@ class DynamicAgentKernel(
                         }
                     mission.copy(
                         statusLabel =
-                            when (u.status) {
-                                ToolStepStatus.AWAITING_APPROVAL -> "Awaiting approval: ${u.toolName}"
-                                ToolStepStatus.RUNNING -> "Running ${u.displayTitle}"
+                            when {
+                                u.toolName == "update_focus" -> mission.statusLabel
+                                u.status == ToolStepStatus.AWAITING_APPROVAL -> "Awaiting approval: ${u.toolName}"
+                                u.status == ToolStepStatus.RUNNING -> "Running ${u.displayTitle}"
                                 else -> mission.statusLabel
                             },
                         timeline = timeline,
@@ -945,13 +1013,15 @@ class DynamicAgentKernel(
                     toolHub.onWorkspaceMutated()
                 }
                 val finalMode = runtimes[missionId]?.policyEngine?.approvalMode ?: ApprovalMode.DEFAULT
-                val needTerminalNarrative = narrativeBuf.isEmpty() && ev.finalText.isNotBlank() && !markNarrativeAdded()
+                val needTerminalNarrative = !tracker.hasAnyNarrative && ev.finalText.isNotBlank()
+                val fallbackNarrativeId = tracker.narrativeId
+                if (needTerminalNarrative) tracker.markNarrativeAdded()
                 updateMission(missionId) {
                     val nextTimeline =
                         if (needTerminalNarrative) {
                             it.timeline +
                                 TimelineEntry.NarrativeEntry(
-                                    id = narrativeId,
+                                    id = fallbackNarrativeId,
                                     markdown = ev.finalText,
                                     isStreaming = false,
                                 )
@@ -1066,7 +1136,16 @@ class DynamicAgentKernel(
             addAll(listOf("run_shell_command", "start_server", "stop_server", "read_terminal"))
         }
         if (ToolCapabilityGroup.BROWSER !in enabledGroups) {
-            addAll(listOf("browser_open", "browser_inspect", "browser_click", "browser_type", "browser_eval"))
+            addAll(
+                listOf(
+                    "browser_open",
+                    "browser_inspect",
+                    "browser_click",
+                    "browser_type",
+                    "browser_eval",
+                    "browser_console_logs",
+                )
+            )
         }
         if (ToolCapabilityGroup.GIT !in enabledGroups) {
             addAll(listOf("git_status", "git_diff", "git_log", "git_commit"))
@@ -1075,7 +1154,7 @@ class DynamicAgentKernel(
             addAll(listOf("web_fetch", "google_web_search"))
         }
         if (ToolCapabilityGroup.SUBAGENTS !in enabledGroups) {
-            add("delegate_to_agent")
+            addAll(listOf("delegate_to_agent", "dispatch_parallel_agents"))
         }
     }
 
@@ -1085,21 +1164,22 @@ class DynamicAgentKernel(
         }
     }
 
-    private fun finalizeStreamingEntries(
-        missionId: String,
-        reasoningId: String,
-        narrativeId: String,
-        turnStartMs: Long,
-    ) {
+    private fun finalizeStreamingEntries(missionId: String, tracker: TimelineSegmentTracker) {
+        val currentReasoningId = tracker.reasoningId
+        val currentNarrativeId = tracker.narrativeId
         updateMission(missionId) { mission ->
             mission.copy(
                 timeline =
                     mission.timeline.map { entry ->
                         when {
-                            entry is TimelineEntry.ReasoningEntry && entry.id == reasoningId ->
-                                entry.copy(isStreaming = false, elapsedMs = System.currentTimeMillis() - turnStartMs)
-                            entry is TimelineEntry.NarrativeEntry && entry.id == narrativeId ->
-                                entry.copy(isStreaming = false)
+                            entry is TimelineEntry.ReasoningEntry &&
+                                (entry.id == currentReasoningId || entry.isStreaming) ->
+                                entry.copy(
+                                    isStreaming = false,
+                                    elapsedMs = System.currentTimeMillis() - tracker.turnStartMs,
+                                )
+                            entry is TimelineEntry.NarrativeEntry &&
+                                (entry.id == currentNarrativeId || entry.isStreaming) -> entry.copy(isStreaming = false)
                             else -> entry
                         }
                     }

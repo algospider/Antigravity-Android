@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
 package dev.antigravity.mobile.kernel.services
 
 import dev.antigravity.mobile.kernel.policy.ApprovalMode
@@ -126,4 +128,19 @@ class ModelRouterService(
     }
 
     fun isReasoningReplayDisabled(): Boolean = disableThinkingHistoryReplay
+
+    fun forSubagentOverride(modelOverride: String?): ModelRouterService {
+        val clean = modelOverride?.trim()?.takeIf { it.isNotEmpty() } ?: return this
+        val matched =
+            primaryProvider.models.firstOrNull {
+                it.modelId.equals(clean, ignoreCase = true) || it.displayName.equals(clean, ignoreCase = true)
+            }
+        val resolvedModel = matched ?: primaryModel.copy(modelId = clean, displayName = clean)
+        return ModelRouterService(
+            primaryProvider = primaryProvider,
+            primaryModel = resolvedModel,
+            fallbackProvider = fallbackProvider,
+            fallbackModel = fallbackModel,
+        )
+    }
 }

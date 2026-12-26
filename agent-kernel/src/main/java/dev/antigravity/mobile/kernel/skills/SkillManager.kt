@@ -62,6 +62,54 @@ class SkillManager(private val workspaceRootProvider: () -> File, private val gl
                         .trimIndent(),
                 isBuiltin = true,
             ),
+            SkillDefinition(
+                name = "brainstorming-and-planning",
+                description =
+                    "Phase 0 discovery & architecture alignment before coding non-trivial features: uncover constraints, compare 2+ approaches, and lock verification criteria.",
+                location = "builtin://brainstorming-and-planning",
+                body =
+                    """
+                    # Brainstorming & Architecture Planning
+                    1. Before editing files, inspect callers, conventions, tests, and config using parallel `glob`/`grep_search`/`read_file`.
+                    2. Clarify 3-5 concrete success criteria, non-obvious edge cases, and failure modes.
+                    3. Weigh at least 2 implementation options internally; pick the cleanest modular design avoiding duplication.
+                    4. Initialize a concise `write_todos` plan (3-7 steps) and enter execution cleanly.
+                    """
+                        .trimIndent(),
+                isBuiltin = true,
+            ),
+            SkillDefinition(
+                name = "frontend-ui-craft",
+                description =
+                    "High-craft UI/web design & browser QA workflow: distinctive typography/palette, responsive layouts, zero boilerplate aesthetics, and mandatory live DOM+console verification.",
+                location = "builtin://frontend-ui-craft",
+                body =
+                    """
+                    # Frontend UI Craft & Verification
+                    - Commit to an intentional visual system: distinctive font hierarchy, balanced palette contrast (>= 4.5:1 AA), clear visual focal points, and responsive mobile + desktop spacing.
+                    - Style every interactive state (`:hover`, `:focus-visible`, disabled, loading, empty, error) and respect `prefers-reduced-motion`.
+                    - Use compositor-friendly animations (`transform`, `opacity`).
+                    - Mandatory QA: serve/open with `browser_open`, inspect layout with `browser_inspect`, run assertions via `browser_eval`, and confirm zero errors via `browser_console_logs`.
+                    """
+                        .trimIndent(),
+                isBuiltin = true,
+            ),
+            SkillDefinition(
+                name = "code-review",
+                description =
+                    "Senior code-quality & security review: audit diffs and connected callers for correctness bugs, edge cases, trust boundaries, duplication, and missing tests.",
+                location = "builtin://code-review",
+                body =
+                    """
+                    # Senior Code Review Checklist
+                    1. Inspect changed files AND callers/callees/tests via `git_diff`, `grep_search`, and `read_file`.
+                    2. Check correctness edge cases, null/bounds safety, coroutine/cancellation safety, and security trust boundaries.
+                    3. Flag duplicated logic, unnecessary wrappers/abstractions, dead code, and untested branches.
+                    4. Prioritize findings by severity (Critical / Major / Minor) with exact file paths, line numbers, and concrete fixes.
+                    """
+                        .trimIndent(),
+                isBuiltin = true,
+            ),
         )
 
     private var discovered: Map<String, SkillDefinition> = emptyMap()

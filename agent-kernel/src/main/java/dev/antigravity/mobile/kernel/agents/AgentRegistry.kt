@@ -14,6 +14,7 @@ data class LocalAgentDefinition(
     val maxTurns: Int = 16,
     val maxTimeMinutes: Int = 8,
     val outputRequired: Boolean = true,
+    val isReadOnly: Boolean = false,
 )
 
 /**
@@ -37,6 +38,29 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                     modelOverride = custom.model,
                     maxTurns = custom.maxTurns ?: 14,
                     maxTimeMinutes = custom.maxTimeMinutes ?: 6,
+                    isReadOnly =
+                        custom.tools.isNotEmpty() &&
+                            custom.tools.all { t ->
+                                t in
+                                    setOf(
+                                        "read_file",
+                                        "read_many_files",
+                                        "list_directory",
+                                        "glob",
+                                        "grep_search",
+                                        "search_symbols",
+                                        "git_status",
+                                        "git_diff",
+                                        "git_log",
+                                        "web_fetch",
+                                        "google_web_search",
+                                        "read_terminal",
+                                        "browser_inspect",
+                                        "browser_console_logs",
+                                        "list_mcp_resources",
+                                        "complete_task",
+                                    )
+                            },
                 )
         }
         return agents.values.toList()
@@ -58,7 +82,7 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 name = "codebase_investigator",
                 displayName = "Codebase Investigator",
                 description =
-                    "Read-only architectural & root-cause investigator. Explores files, symbols, and git history, returning a structured findings report with exact file paths and symbol names.",
+                    "Read-only architectural & root-cause investigator. Explores files, symbols, and git history in parallel, returning a structured findings report with exact file paths and symbol names.",
                 allowedTools =
                     setOf(
                         "read_file",
@@ -75,13 +99,44 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 systemPrompt =
                     """
                     You are Codebase Investigator, an expert software researcher. Your job is strictly read-only analysis.
-                    - Use `glob`, `grep_search`, `search_symbols`, and targeted `read_file` calls to trace implementation details thoroughly.
+                    - Batch independent `glob`, `grep_search`, `search_symbols`, and targeted `read_file` calls together.
                     - Never guess symbol names or line contents: verify every fact with tools.
                     - When done, MUST call `complete_task` with a dense, evidence-backed structured report listing key files, symbols, architecture findings, and next steps.
                     """
                         .trimIndent(),
                 maxTurns = 16,
                 maxTimeMinutes = 5,
+                isReadOnly = true,
+            ),
+            LocalAgentDefinition(
+                name = "researcher",
+                displayName = "Docs & Code Researcher",
+                description =
+                    "Read-only codebase + web research agent for API verification, library docs lookup, and multi-source synthesis.",
+                allowedTools =
+                    setOf(
+                        "read_file",
+                        "read_many_files",
+                        "list_directory",
+                        "glob",
+                        "grep_search",
+                        "search_symbols",
+                        "web_fetch",
+                        "google_web_search",
+                        "list_mcp_resources",
+                        "complete_task",
+                    ),
+                systemPrompt =
+                    """
+                    You are Researcher, specializing in combining local codebase inspection with up-to-date online documentation.
+                    - Locate relevant local code first, then verify external APIs via `google_web_search` or `web_fetch`.
+                    - Cite exact observed URLs, file paths, and API signatures without guessing.
+                    - Finish via `complete_task`.
+                    """
+                        .trimIndent(),
+                maxTurns = 14,
+                maxTimeMinutes = 5,
+                isReadOnly = true,
             ),
             LocalAgentDefinition(
                 name = "generalist",
@@ -96,19 +151,20 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 systemPrompt =
                     """
                     You are Generalist Subagent, executing a focused delegated engineering objective autonomously.
-                    - Complete all parts of the requested task thoroughly within your permitted tools.
-                    - Verify every edit with build/test checks before completing.
+                    - Read target files before modifying them (`replace`, `apply_patch`, or `write_file`).
+                    - Run build/test checks via `run_shell_command` after your final edit and verify exact output.
                     - Finish by calling `complete_task` with a concise factual report of changes and verified results.
                     """
                         .trimIndent(),
-                maxTurns = 20,
+                maxTurns = 22,
                 maxTimeMinutes = 10,
+                isReadOnly = approvalMode == ApprovalMode.PLAN,
             ),
             LocalAgentDefinition(
                 name = "verifier",
                 displayName = "Build & Test Verifier",
                 description =
-                    "Verification specialist that inspects recent diffs and executes build, test, and format checks before reporting PASS/FAIL with exact output.",
+                    "Verification specialist that inspects recent diffs and executes build, test, lint, and Python/Linux checks before reporting PASS/FAIL with exact output.",
                 allowedTools =
                     setOf(
                         "read_file",
@@ -125,12 +181,13 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                     """
                     You are Build & Test Verifier. Never approve blindly:
                     1. Inspect modified files via `git_status` / `git_diff` or `read_file`.
-                    2. Run the project's build/test/format commands via `run_shell_command`.
+                    2. Run the project's build/test/format checks via `run_shell_command` (in Ubuntu PRoot Linux).
                     3. Call `complete_task` with PASS or FAIL backed by observed command output and exact errors if any.
                     """
                         .trimIndent(),
-                maxTurns = 12,
+                maxTurns = 14,
                 maxTimeMinutes = 6,
+                isReadOnly = false,
             ),
             LocalAgentDefinition(
                 name = "reviewer",
@@ -140,6 +197,7 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                 allowedTools =
                     setOf(
                         "read_file",
+                        "read_many_files",
                         "glob",
                         "grep_search",
                         "search_symbols",
@@ -157,6 +215,38 @@ class AgentRegistry(private val workspaceRootProvider: () -> File, private val g
                         .trimIndent(),
                 maxTurns = 12,
                 maxTimeMinutes = 5,
+                isReadOnly = true,
+            ),
+            LocalAgentDefinition(
+                name = "browser_qa",
+                displayName = "Browser UI Verifier",
+                description =
+                    "Starts workspace preview servers, inspects live rendered DOM and JavaScript console errors in WebView, and reports UI/interaction findings.",
+                allowedTools =
+                    setOf(
+                        "read_file",
+                        "glob",
+                        "start_server",
+                        "stop_server",
+                        "browser_open",
+                        "browser_inspect",
+                        "browser_console_logs",
+                        "browser_click",
+                        "browser_type",
+                        "browser_eval",
+                        "complete_task",
+                    ),
+                systemPrompt =
+                    """
+                    You are Browser UI Verifier. Inspect live rendered web apps thoroughly:
+                    1. Open `preview://` (or the target localhost URL) using `browser_open`.
+                    2. Inspect interactive elements via `browser_inspect` and check `browser_console_logs` for JS errors or failed loads.
+                    3. Test core interactive controls via `browser_click` / `browser_type` / `browser_eval` and report observed results via `complete_task`.
+                    """
+                        .trimIndent(),
+                maxTurns = 12,
+                maxTimeMinutes = 5,
+                isReadOnly = false,
             ),
         )
 }

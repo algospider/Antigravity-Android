@@ -70,6 +70,7 @@ data class ToolExecutionContext(
     val isSubagent: Boolean = false,
     val untrustedContextTainted: Boolean = false,
     val onToolOutputChunk: suspend (String) -> Unit = {},
+    val onFocusChanged: (String) -> Unit = {},
     val onTodosChanged: (List<TaskItem>) -> Unit = {},
     val onTopicChanged: (TopicTransition) -> Unit = {},
     val onArtifactPublished: (ArtifactRecord) -> Unit = {},
@@ -85,6 +86,7 @@ data class SubagentLiveEvent(
     val statusText: String,
     val detailText: String = "",
     val isTerminal: Boolean = false,
+    val instanceId: String = agentName,
 )
 
 interface ToolInvocation {
@@ -206,8 +208,26 @@ class ToolRegistry {
             isLenient = true
         }
 
-        fun parseArgsObject(rawJson: String): JsonObject =
-            runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrDefault(buildJsonObject {})
+        fun parseArgsObject(rawJson: String): JsonObject {
+            val trimmed = rawJson.trim()
+            if (trimmed.isBlank()) return buildJsonObject {}
+            runCatching {
+                return json.parseToJsonElement(trimmed).jsonObject
+            }
+            // Strip optional markdown code fences or prose wrapper emitted by smaller models.
+            val unfenced = trimmed.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            runCatching {
+                return json.parseToJsonElement(unfenced).jsonObject
+            }
+            val start = unfenced.indexOf('{')
+            val end = unfenced.lastIndexOf('}')
+            if (start >= 0 && end > start) {
+                runCatching {
+                    return json.parseToJsonElement(unfenced.substring(start, end + 1)).jsonObject
+                }
+            }
+            return buildJsonObject {}
+        }
 
         fun JsonObject.str(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 

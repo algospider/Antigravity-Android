@@ -7,7 +7,16 @@ import dev.antigravity.mobile.kernel.policy.PolicyEvaluationRequest
 import dev.antigravity.mobile.kernel.policy.ToolKind
 import dev.antigravity.mobile.kernel.tools.ToolRegistry.Companion.str
 import dev.antigravity.mobile.llm.models.InputSchema
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
  * Port of gemini-cli `AgentTool` (`delegate_to_agent`, aliased with `spawn_subagent` for compatibility): invokes
@@ -32,24 +41,31 @@ class AgentDelegationTool(
         schemaObj(required = listOf("agent_name", "prompt")) {
             strProp(
                 "agent_name",
-                "Exact subagent name (e.g. 'codebase_investigator', 'generalist', 'verifier', 'reviewer').",
+                "Exact subagent name (e.g. 'codebase_investigator', 'researcher', 'generalist', 'verifier', 'browser_qa', 'reviewer').",
             )
             strProp(
                 "prompt",
                 "Complete detailed query/task specification for the subagent, including context and expected output.",
+            )
+            boolProp(
+                "wait_for_previous",
+                "Optional: set false to run concurrently with other read-only subagent calls in the same turn.",
             )
         }
 
     override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
         val requestedName = args.str("agent_name") ?: args.str("role") ?: "codebase_investigator"
         val prompt = args.str("prompt") ?: args.str("task").orEmpty()
+        val def = agentRegistry.getDefinition(requestedName, context.policyEngine.approvalMode)
+        val waitPrev = (args["wait_for_previous"] as? JsonPrimitive)?.booleanOrNull ?: (def?.isReadOnly != true)
+        val parallelSafe = (def?.isReadOnly == true) && !waitPrev
         return object : ToolInvocation {
             override val toolName = name
             override val displayName = "Subagent: $requestedName"
             override val kind = ToolKind.AGENT
             override val argsJson = args.toString()
-            override val isParallelizable = false
-            override val waitForPrevious = true
+            override val isParallelizable = parallelSafe
+            override val waitForPrevious = waitPrev
 
             override fun getDisplayTitle() = "Delegate to $requestedName"
 
@@ -60,7 +76,7 @@ class AgentDelegationTool(
                 targetApprovalMode: ApprovalMode?,
                 onLiveOutput: suspend (String) -> Unit,
             ): ToolExecutionResult {
-                val def =
+                val activeDef =
                     agentRegistry.getDefinition(requestedName, context.policyEngine.approvalMode)
                         ?: return ToolExecutionResult(
                             "Unknown subagent '$requestedName'. Available: ${agentRegistry.getAllDefinitions().map { it.name }}",
@@ -69,11 +85,140 @@ class AgentDelegationTool(
                 if (prompt.isBlank()) {
                     return ToolExecutionResult("Subagent prompt must not be empty.", isError = true)
                 }
-                val outcome = executorFactory().run(def, prompt, context)
+                if (!parallelSafe) {
+                    context.onFocusChanged("Delegating to ${activeDef.displayName}")
+                }
+                val outcome = executorFactory().run(activeDef, prompt, context)
                 return ToolExecutionResult(
-                    "Subagent '${def.name}' finished (${outcome.terminateMode}, ${outcome.turnsExecuted} turns):\n\n${outcome.reportText}"
+                    "Subagent '${activeDef.name}' finished (${outcome.terminateMode}, ${outcome.turnsExecuted} turns):\n\n${outcome.reportText}"
                 )
             }
+        }
+    }
+}
+
+/**
+ * Concurrent multi-subagent fan-out tool (aliases `dispatch_parallel_subagents`): executes up to 6 independent subagent
+ * briefs simultaneously under isolated observers and aggregates every structured report.
+ */
+class ParallelAgentsTool(
+    private val agentRegistry: AgentRegistry,
+    private val executorFactory: () -> LocalAgentExecutor,
+) : DeclarativeTool {
+    override val name = "dispatch_parallel_agents"
+    override val displayName = "Dispatch Parallel Subagents"
+    override val kind = ToolKind.AGENT
+    override val isParallelizable = false
+
+    override val description: String
+        get() {
+            val names = agentRegistry.getAllDefinitions().joinToString(", ") { it.name }
+            return "Runs 1 to 6 independent subagent tasks concurrently in parallel and returns all reports together. Available agents: $names."
+        }
+
+    override fun schema(): InputSchema =
+        schemaObj(required = listOf("tasks")) {
+            putJsonObject("tasks") {
+                put("type", "array")
+                put(
+                    "description",
+                    "List of 1..6 subagent tasks executed concurrently: [{\"agent_name\":\"...\",\"prompt\":\"...\"}].",
+                )
+                putJsonObject("items") {
+                    put("type", "object")
+                    putJsonObject("properties") {
+                        strProp(
+                            "agent_name",
+                            "Subagent role name (e.g. 'codebase_investigator', 'researcher', 'reviewer', 'browser_qa').",
+                        )
+                        strProp("prompt", "Complete self-contained task prompt and expected output.")
+                    }
+                }
+            }
+        }
+
+    override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
+        val rawTasks = parseTaskSpecs(args)
+        return object : ToolInvocation {
+            override val toolName = name
+            override val displayName = this@ParallelAgentsTool.displayName
+            override val kind = this@ParallelAgentsTool.kind
+            override val argsJson = args.toString()
+            override val isParallelizable = false
+            override val waitForPrevious = true
+
+            override fun getDisplayTitle() = "Parallel subagents (${rawTasks.size.coerceAtLeast(1)})"
+
+            override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
+
+            override suspend fun execute(
+                modifiedPayload: String?,
+                targetApprovalMode: ApprovalMode?,
+                onLiveOutput: suspend (String) -> Unit,
+            ): ToolExecutionResult {
+                if (rawTasks.isEmpty()) {
+                    return ToolExecutionResult(
+                        "Provide a non-empty `tasks` array of {agent_name, prompt} items.",
+                        isError = true,
+                    )
+                }
+                val mode = context.policyEngine.approvalMode
+                val resolved =
+                    rawTasks.take(6).map { (agentName, prompt) ->
+                        val def =
+                            agentRegistry.getDefinition(agentName, mode)
+                                ?: return ToolExecutionResult(
+                                    "Unknown or disabled subagent '$agentName'. Available: ${agentRegistry.getAllDefinitions(mode).map { it.name }}",
+                                    isError = true,
+                                )
+                        if (prompt.isBlank()) {
+                            return ToolExecutionResult(
+                                "Subagent task prompt for '$agentName' must not be blank.",
+                                isError = true,
+                            )
+                        }
+                        def to prompt
+                    }
+
+                context.onFocusChanged("Running ${resolved.size} parallel subagents")
+                val outcomes = coroutineScope {
+                    resolved
+                        .mapIndexed { idx, (def, subPrompt) ->
+                            async {
+                                onLiveOutput("Started [${idx + 1}/${resolved.size}] ${def.name}")
+                                val outcome = executorFactory().run(def, subPrompt, context)
+                                Triple(idx + 1, def, outcome)
+                            }
+                        }
+                        .awaitAll()
+                }
+                val combined =
+                    outcomes.joinToString("\n\n---\n\n") { (idx, def, outcome) ->
+                        "### [${idx}/${outcomes.size}] ${def.name} (${outcome.terminateMode}, ${outcome.turnsExecuted} turns)\n${outcome.reportText}"
+                    }
+                val allErrored = outcomes.all { it.third.terminateMode == LocalAgentExecutor.TerminateMode.ERROR }
+                return ToolExecutionResult(combined, isError = allErrored)
+            }
+        }
+    }
+
+    private fun parseTaskSpecs(args: JsonObject): List<Pair<String, String>> {
+        val rawEl = args["tasks"] ?: return emptyList()
+        val array =
+            when (rawEl) {
+                is JsonArray -> rawEl
+                is JsonPrimitive ->
+                    runCatching { ToolRegistry.json.parseToJsonElement(rawEl.content) as? JsonArray }.getOrNull()
+                else -> null
+            } ?: return emptyList()
+        return array.mapNotNull { item ->
+            runCatching {
+                    val obj = item.jsonObject
+                    val agent = obj.str("agent_name") ?: obj.str("role") ?: "codebase_investigator"
+                    val prompt = obj.str("prompt") ?: obj.str("task").orEmpty()
+                    agent to prompt
+                }
+                .getOrNull()
         }
     }
 }
@@ -116,11 +261,13 @@ object CoreToolRegistrar {
         registry.register(WebSearchTool())
         registry.registerAlias("web_search", "google_web_search")
 
-        // Planning, Tracking, Topic, Elicitation, Memory, Skills, Archive
+        // Planning, Tracking, Focus, Topic, Elicitation, Memory, Skills, Archive
         registry.register(EnterPlanModeTool())
         registry.register(ExitPlanModeTool())
         registry.register(WriteTodosTool())
         registry.registerAlias("update_task_board", "write_todos")
+        registry.registerAlias("update_steps", "write_todos")
+        registry.register(UpdateFocusTool())
         registry.register(TrackerCreateTaskTool())
         registry.register(TrackerUpdateTaskTool())
         registry.register(TrackerListTasksTool())
@@ -136,6 +283,7 @@ object CoreToolRegistrar {
         registry.register(BrowserClickTool())
         registry.register(BrowserTypeTool())
         registry.register(BrowserEvalTool())
+        registry.register(BrowserConsoleLogsTool())
         registry.register(PublishArtifactTool())
 
         // MCP & Subagents
@@ -145,6 +293,8 @@ object CoreToolRegistrar {
         }
         registry.register(AgentDelegationTool(agentRegistry, executorFactory))
         registry.registerAlias("spawn_subagent", "delegate_to_agent")
+        registry.register(ParallelAgentsTool(agentRegistry, executorFactory))
+        registry.registerAlias("dispatch_parallel_subagents", "dispatch_parallel_agents")
 
         return registry
     }

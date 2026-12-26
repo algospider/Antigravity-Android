@@ -53,6 +53,7 @@ sealed interface SchedulerEvent {
         val diffPreview: String? = null,
         val durationMs: Long = 0L,
         val isBackground: Boolean = false,
+        val argsJson: String = "",
     ) : SchedulerEvent
 
     data class LiveOutput(val callId: String, val toolName: String, val chunk: String) : SchedulerEvent
@@ -109,8 +110,8 @@ class Scheduler(
             val canRunInBatch = inv != null && inv.isParallelizable && !inv.waitForPrevious
             val prevBatch = batches.lastOrNull()
             val prevCanBatch =
-                prevBatch?.lastOrNull()?.invocation?.let { it.isParallelizable && !it.waitForPrevious } ?: false
-            if (canRunInBatch && prevCanBatch && prevBatch != null) {
+                prevBatch?.lastOrNull()?.invocation?.let { it.isParallelizable && !it.waitForPrevious } == true
+            if (canRunInBatch && prevBatch != null && prevCanBatch) {
                 prevBatch.add(item)
             } else {
                 batches.add(mutableListOf(item))
@@ -149,6 +150,7 @@ class Scheduler(
                     displayTitle = req.toolName,
                     status = ToolStepStatus.ERROR,
                     summary = errMsg,
+                    argsJson = req.argsJson,
                 )
             )
             return ScheduledToolOutcome(
@@ -168,7 +170,16 @@ class Scheduler(
         when (beforeHook) {
             is HookDecision.Block -> {
                 val text = beforeHook.syntheticOutput ?: "Blocked by hook: ${beforeHook.reason}"
-                onEvent(SchedulerEvent.StatusUpdate(req.callId, req.toolName, title, ToolStepStatus.DENIED, text))
+                onEvent(
+                    SchedulerEvent.StatusUpdate(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        displayTitle = title,
+                        status = ToolStepStatus.DENIED,
+                        summary = text,
+                        argsJson = req.argsJson,
+                    )
+                )
                 return ScheduledToolOutcome(
                     callId = req.callId,
                     toolName = req.toolName,
@@ -182,7 +193,16 @@ class Scheduler(
             }
             is HookDecision.Stop -> {
                 val msg = "Execution stopped by hook: ${beforeHook.reason}"
-                onEvent(SchedulerEvent.StatusUpdate(req.callId, req.toolName, title, ToolStepStatus.DENIED, msg))
+                onEvent(
+                    SchedulerEvent.StatusUpdate(
+                        callId = req.callId,
+                        toolName = req.toolName,
+                        displayTitle = title,
+                        status = ToolStepStatus.DENIED,
+                        summary = msg,
+                        argsJson = req.argsJson,
+                    )
+                )
                 return ScheduledToolOutcome(
                     callId = req.callId,
                     toolName = req.toolName,
@@ -204,6 +224,7 @@ class Scheduler(
                 displayTitle = title,
                 status = ToolStepStatus.AWAITING_APPROVAL,
                 summary = "Checking policy...",
+                argsJson = req.argsJson,
             )
         )
 
@@ -235,6 +256,7 @@ class Scheduler(
                     displayTitle = title,
                     status = ToolStepStatus.DENIED,
                     summary = cancelReason,
+                    argsJson = req.argsJson,
                 )
             )
             hookSystem.fireAfterTool(req.toolName, cancelReason, isError = true)
@@ -257,6 +279,7 @@ class Scheduler(
                 displayTitle = title,
                 status = ToolStepStatus.RUNNING,
                 summary = "Running $title...",
+                argsJson = req.argsJson,
             )
         )
 
@@ -300,6 +323,7 @@ class Scheduler(
                 outputText = uiOutput.take(12_000),
                 diffPreview = diffBlock,
                 durationMs = elapsedMs,
+                argsJson = req.argsJson,
             )
         )
         hookSystem.fireAfterTool(req.toolName, modelResult.llmContent, modelResult.isError)
