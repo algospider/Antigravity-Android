@@ -117,41 +117,51 @@
     articles.forEach((art) => observer.observe(art));
   }
 
-  // Hydrate newer GitHub release download links automatically when available
-  fetch("https://api.github.com/repos/algospider/Botix-Studio/releases/latest")
-    .then((res) => (res.ok ? res.json() : null))
-    .then((rel) => {
-      if (!rel || !Array.isArray(rel.assets)) return;
-      const apk = rel.assets.find((a) => a.name && a.name.endsWith(".apk"));
-      if (!apk || !apk.browser_download_url) return;
-      const sizeMiB = `${(apk.size / (1024 * 1024)).toFixed(1)} MiB`;
-      const heroLink = document.getElementById("hero-download-link");
-      const cardLink = document.getElementById("card-download-link");
-      const heroSize = document.getElementById("hero-apk-size");
-      const releaseTitle = document.getElementById("release-title");
-      const releaseMeta = document.getElementById("release-meta");
-      const digestEl = document.getElementById("apk-sha256");
+  // Hydrate newer GitHub release download links automatically only on the download landing page
+  const releaseMeta = document.getElementById("release-meta");
+  if (releaseMeta) {
+    fetch("https://api.github.com/repos/algospider/Botix-Studio/releases/latest")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((rel) => {
+        if (!rel || !Array.isArray(rel.assets)) return;
+        const apk = rel.assets.find((a) => a.name && a.name.endsWith(".apk"));
+        if (!apk || !apk.browser_download_url) return;
+        const sizeMiB = `${(apk.size / (1024 * 1024)).toFixed(1)} MiB`;
+        const heroLink = document.getElementById("hero-download-link");
+        const heroLabel = heroLink?.querySelector("span");
+        const cardLink = document.getElementById("card-download-link");
+        const heroSize = document.getElementById("hero-apk-size");
+        const releaseTitle = document.getElementById("release-title");
+        const digestEl = document.getElementById("apk-sha256");
 
-      if (heroLink) heroLink.href = apk.browser_download_url;
-      if (cardLink) {
-        cardLink.href = apk.browser_download_url;
-        cardLink.textContent = `Download APK (${sizeMiB})`;
-      }
-      if (heroSize) heroSize.textContent = `${sizeMiB} · Universal ABIs`;
-      if (releaseTitle && rel.name) releaseTitle.textContent = rel.name;
-      if (releaseMeta && apk.name) {
-        releaseMeta.textContent = "Artifact: ";
-        const codeEl = document.createElement("code");
-        codeEl.textContent = apk.name;
-        releaseMeta.appendChild(codeEl);
-        releaseMeta.appendChild(document.createTextNode(" · APK Signature Scheme v2"));
-      }
-      if (digestEl && typeof apk.digest === "string" && apk.digest.startsWith("sha256:")) {
-        const cleanHex = apk.digest.slice("sha256:".length);
-        digestEl.textContent = cleanHex;
-        const copyBtn = digestEl.closest(".checksum-box")?.querySelector(".copy-btn");
-        if (copyBtn) copyBtn.setAttribute("data-copy", cleanHex);
-      }
-    })
-    .catch(() => {});
+        if (heroLink) heroLink.href = apk.browser_download_url;
+        if (heroLabel && rel.tag_name) {
+          heroLabel.textContent = `Download Botix ${rel.tag_name} APK`;
+        }
+        if (cardLink) {
+          cardLink.href = apk.browser_download_url;
+          cardLink.textContent = `Download APK (${sizeMiB})`;
+        }
+        if (heroSize) heroSize.textContent = `${sizeMiB} · Universal ABIs`;
+        if (releaseTitle && rel.name) releaseTitle.textContent = rel.name;
+        if (apk.name) {
+          const suffix =
+            rel.tag_name === "v2.2.0"
+              ? " · Version Code 3 · APK Signature Scheme v2"
+              : " · APK Signature Scheme v2";
+          releaseMeta.textContent = "Artifact: ";
+          const codeEl = document.createElement("code");
+          codeEl.textContent = apk.name;
+          releaseMeta.appendChild(codeEl);
+          releaseMeta.appendChild(document.createTextNode(suffix));
+        }
+        if (digestEl && typeof apk.digest === "string" && apk.digest.startsWith("sha256:")) {
+          const cleanHex = apk.digest.slice("sha256:".length);
+          digestEl.textContent = cleanHex;
+          const copyBtn = digestEl.closest(".checksum-box")?.querySelector(".copy-btn");
+          if (copyBtn) copyBtn.setAttribute("data-copy", cleanHex);
+        }
+      })
+      .catch(() => {});
+  }
 })();
