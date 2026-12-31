@@ -3,6 +3,7 @@
 An autonomous Android coding workspace built with Jetpack Compose, a Kotlin agent kernel, Rust JNI engines, JGit, an embedded WebView browser, and an Ubuntu 24.04 PRoot Linux terminal.
 
 - Package ID: `dev.algospider.agent`
+- Website and docs: https://algospider.github.io/Botix-Studio/
 - Current release: [v2.2.0](https://github.com/algospider/Botix-Studio/releases/tag/v2.2.0)
 - All releases: https://github.com/algospider/Botix-Studio/releases
 - License: [Apache-2.0](./LICENSE)

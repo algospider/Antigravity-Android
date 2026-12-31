@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Botix — Android AI Coding Workspace, Linux Terminal &amp; Docs</title>
+  <meta name="description" content="Download Botix v2.2.0 APK and read documentation for the autonomous Android coding workspace with Kotlin agent kernel, Rust JNI engines, Ubuntu 24.04 PRoot terminal, JGit, and built-in browser QA." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Botix — Autonomous Android Coding Workspace" />
+  <meta property="og:description" content="On-device Kotlin agent kernel, Ubuntu 24.04 Linux terminal via proot-rs, native Rust search and patch engines, JGit, and WebView QA." />
+  <meta property="og:url" content="https://algospider.github.io/Botix-Studio/" />
+  <meta property="og:image" content="https://algospider.github.io/Botix-Studio/assets/screenshots/mission.png" />
+  <meta name="theme-color" content="#0B0C10" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Botix home">
+        <svg class="brand-mark" width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="16" fill="#161822" stroke="#2E3448" stroke-width="2"/>
+          <path d="M21 18H35.5C40.75 18 44 20.8 44 25.1C44 28.1 42.2 30.3 39.4 31.3C42.9 32.2 45 34.8 45 38.4C45 43.2 41.3 46 35.6 46H21V18ZM27 29.4H34.4C37.1 29.4 38.6 28.1 38.6 26C38.6 23.9 37.1 22.7 34.4 22.7H27V29.4ZM27 41.2H35C38 41.2 39.5 39.9 39.5 37.6C39.5 35.3 38 34 35 34H27V41.2Z" fill="currentColor"/>
+          <circle cx="48" cy="16" r="4" fill="#34D399"/>
+        </svg>
+        <span class="brand-name">Botix</span>
+        <span class="version-pill">v2.2.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#download">Download</a>
+        <a href="#docs">Docs</a>
+        <a href="#showcase">Screenshots</a>
+        <a href="#modules">Modules</a>
+        <a href="https://github.com/algospider/Botix-Studio" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light or dark theme">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+        <a class="nav-cta" href="https://github.com/algospider/Botix-Studio/releases/download/v2.2.0/Botix-v2.2.0-release.apk">
+          Download APK
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>Autonomous Android coding studio with a local Linux runtime.</h1>
+          <p class="hero-lede">
+            Run multi-step coding tasks, edit files with tree-sitter and Monarch syntax highlighting, manage Git repositories, test live web builds, and work inside an unprivileged Ubuntu 24.04 shell directly on your phone.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn-primary" id="hero-download-link" href="https://github.com/algospider/Botix-Studio/releases/download/v2.2.0/Botix-v2.2.0-release.apk">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span>Download Botix v2.2.0 APK</span>
+            </a>
+            <a class="btn-secondary" href="#docs">Read Documentation</a>
+          </div>
+
+          <dl class="hero-facts">
+            <div class="fact-item">
+              <dt>Package ID</dt>
+              <dd><code>dev.algospider.agent</code></dd>
+            </div>
+            <div class="fact-item">
+              <dt>Android Support</dt>
+              <dd>8.0 to 16 (API 26–36)</dd>
+            </div>
+            <div class="fact-item">
+              <dt>Signed Release</dt>
+              <dd id="hero-apk-size">33.7 MiB · Universal ABIs</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="hero-preview" id="showcase">
+          <div class="preview-tabs" role="tablist" aria-label="Botix interface previews">
+            <button type="button" class="preview-tab is-active" role="tab" aria-selected="true" data-img="./assets/screenshots/mission.png" data-caption="Planning, Fast, and Autonomous agent mission timeline with live progress and verification gates.">Mission</button>
+            <button type="button" class="preview-tab" role="tab" aria-selected="false" data-img="./assets/screenshots/editor.png" data-caption="Workspace file explorer, line-numbered syntax editor, and JGit diff and commit workbench.">Code &amp; Git</button>
+            <button type="button" class="preview-tab" role="tab" aria-selected="false" data-img="./assets/screenshots/terminal.png" data-caption="Native rustix PTY terminal running Ubuntu 24.04 with Python 3.12 and Node toolchains.">Terminal</button>
+            <button type="button" class="preview-tab" role="tab" aria-selected="false" data-img="./assets/screenshots/browser.png" data-caption="Embedded WebView preview with omnibox navigation, DOM snapshots, and console capture.">Browser QA</button>
+            <button type="button" class="preview-tab" role="tab" aria-selected="false" data-img="./assets/screenshots/models.png" data-caption="Multi-provider model selector with live models.dev catalog sync and keyless Kilo support.">Providers</button>
+            <button type="button" class="preview-tab" role="tab" aria-selected="false" data-img="./assets/screenshots/agent.png" data-caption="Autonomy policy modes, subagent overrides, workspace hooks, and OEM setup controls.">Autonomy</button>
+          </div>
+          <figure class="device-frame">
+            <img id="preview-image" src="./assets/screenshots/mission.png" width="360" height="780" alt="Botix Mission Workspace screenshot on Android" loading="eager" />
+            <figcaption id="preview-caption">Planning, Fast, and Autonomous agent mission timeline with live progress and verification gates.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <div class="section-head">
+          <h2>Download &amp; Verify</h2>
+          <p>Signed universal APK ready for Android phones, foldables, and tablets across <code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86</code>, and <code>x86_64</code>.</p>
+        </div>
+
+        <div class="notice-banner" role="note">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="8" x2="12" y2="12"/>
+            <line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+          <div>
+            <strong>Upgrading from Antigravity v2.1.0:</strong> Version 2.2.0 switches to the new Botix signing certificate. Uninstall v2.1.0 once before installing v2.2.0; future Botix updates install in place without losing workspaces or PRoot packages.
+          </div>
+        </div>
+
+        <div class="release-panel">
+          <div class="release-row">
+            <div>
+              <h3 id="release-title">Botix v2.2.0</h3>
+              <p class="release-meta" id="release-meta">Artifact: <code>Botix-v2.2.0-release.apk</code> · Version Code 3 · APK Signature Scheme v2</p>
+            </div>
+            <div class="release-buttons">
+              <a class="btn-primary" id="card-download-link" href="https://github.com/algospider/Botix-Studio/releases/download/v2.2.0/Botix-v2.2.0-release.apk">Download APK (33.7 MiB)</a>
+              <a class="btn-secondary" href="https://github.com/algospider/Botix-Studio/releases" target="_blank" rel="noopener noreferrer">All Releases</a>
+            </div>
+          </div>
+
+          <div class="checksum-grid">
+            <div class="checksum-box">
+              <div class="checksum-label">
+                <span>APK SHA-256 Digest</span>
+                <button type="button" class="copy-btn" data-copy="c83c2f35463e3d91ee1c543d4c1d26a7005a54c49403dae5c59387ba9497ca17">Copy</button>
+              </div>
+              <code class="mono-wrap" id="apk-sha256">c83c2f35463e3d91ee1c543d4c1d26a7005a54c49403dae5c59387ba9497ca17</code>
+            </div>
+
+            <div class="checksum-box">
+              <div class="checksum-label">
+                <span>Signing Certificate SHA-256 (Mohan Sharma · algospider)</span>
+                <button type="button" class="copy-btn" data-copy="d6eff30fd694d56f2b25c7f00b03b04382c2e10821e34b034d4ce4609de6d54b">Copy</button>
+              </div>
+              <code class="mono-wrap">d6eff30fd694d56f2b25c7f00b03b04382c2e10821e34b034d4ce4609de6d54b</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="docs">
+      <div class="container docs-shell">
+        <aside class="docs-sidebar" aria-label="Documentation navigation">
+          <div class="doc-search-wrap">
+            <label class="sr-only" for="doc-filter">Filter documentation sections</label>
+            <input type="search" id="doc-filter" placeholder="Filter docs (e.g. proot, kilo, git)..." autocomplete="off" />
+          </div>
+          <nav class="doc-toc" id="doc-toc">
+            <a href="#doc-setup">First-Time Device Setup</a>
+            <a href="#doc-agent">Agent Kernel &amp; Subagents</a>
+            <a href="#doc-terminal">Ubuntu 24.04 Linux Terminal</a>
+            <a href="#doc-providers">AI Providers &amp; Free Models</a>
+            <a href="#doc-workspace">Code Editor, Rust JNI &amp; Git</a>
+            <a href="#doc-browser">Browser QA &amp; MCP Tools</a>
+            <a href="#doc-build">Building &amp; Signing from Source</a>
+          </nav>
+        </aside>
+
+        <div class="docs-content" id="docs-articles">
+          <div class="doc-empty" id="doc-empty" hidden>
+            <p>No documentation sections matched your filter.</p>
+            <button type="button" class="btn-secondary" id="doc-reset-btn">Clear filter</button>
+          </div>
+
+          <article class="doc-article" id="doc-setup" data-keywords="install permissions storage saf posix battery samsung xiaomi phantom process killer">
+            <h2>First-Time Device Setup</h2>
+            <p>Botix opens an interactive Setup Guide on first launch tailored to your Android version and device manufacturer.</p>
+            <h3>Storage choices</h3>
+            <p>Android mounts shared folders such as <code>/sdcard</code> and <code>Downloads</code> with <code>noexec</code> flags and blocks POSIX symlinks. For fast builds (<code>npm</code>, <code>cargo</code>, <code>./gradlew</code>, Python virtualenvs), keep projects inside App-Private POSIX storage or tap Import POSIX to copy an existing folder via Android's System Picker without granting All-Files Access. Grant All-Files Access only when you want Botix to edit folders directly in <code>/sdcard</code>.</p>
+            <h3>Background stability on Android 12–16</h3>
+            <ul>
+              <li>Set Battery Usage to Unrestricted in System App Info so builds and local dev servers are not paused in the background.</li>
+              <li>On Samsung OneUI, add Botix to Never auto sleeping apps under Device Care. On Xiaomi HyperOS, enable Autostart and lock Botix in Recent Apps.</li>
+              <li>If heavy compiles fail with Signal 9, enable Developer Options and turn on Disable child process restrictions (Android's Phantom Process Killer limit).</li>
+            </ul>
+          </article>
+
+          <article class="doc-article" id="doc-agent" data-keywords="agent kernel subagents loop tools checkpoints compression hooks starlark">
+            <h2>Agent Kernel &amp; Subagents</h2>
+            <p>The Kotlin kernel executes multi-step engineering workflows natively with streaming output, mid-turn user steering, and strict tool schema validation.</p>
+            <h3>Autonomy modes and safety</h3>
+            <p>Switch between Planning, Fast, and Autonomous modes from the mission bar. Mutating file operations automatically save file snapshots in <code>kernel-state/checkpoints</code> for deterministic rollback, and every edit runs inline syntax and delimiter checks before completing.</p>
+            <h3>Built-in subagents</h3>
+            <p>Botix ships with six local subagent roles (<code>codebase_investigator</code>, <code>researcher</code>, <code>generalist</code>, <code>verifier</code>, <code>reviewer</code>, and <code>browser_qa</code>) running inside isolated tool registries and child policy buses. Read-only tasks can fan out concurrently through <code>dispatch_parallel_agents</code>.</p>
+            <h3>Context and customization</h3>
+            <p>Long sessions compact older turns into structured checkpoints while archiving verbatim history on disk (<code>read_earlier</code>). Project instructions load automatically from <code>AGENTS.md</code>, <code>GEMINI.md</code>, <code>CLAUDE.md</code>, <code>.agent/skills</code>, and lifecycle hooks in <code>.agent/hooks.json</code>, <code>.gemini/hooks.json</code>, or <code>.claude/hooks.json</code>.</p>
+          </article>
+
+          <article class="doc-article" id="doc-terminal" data-keywords="terminal ubuntu proot rust pty python pip node go cargo">
+            <h2>Ubuntu 24.04 Linux Terminal</h2>
+            <p>The terminal pairs a native Rust <code>rustix</code> PTY bridge (with C JNI fallback) and <code>proot-rs</code> user-space isolation so full Linux packages run without root access across Android 8 through Android 16.</p>
+            <ul>
+              <li>First launch extracts Canonical Ubuntu 24.04 Base, links Python 3.12, installs TLS root certificates, and mounts DNS resolvers cleanly.</li>
+              <li>PRoot temporary and shared-memory directories stay inside persistent app storage to avoid cache-eviction <code>SIGBUS</code> crashes.</li>
+              <li>A Node network-interface compatibility preload keeps frameworks such as Vite, Astro, and Next.js running cleanly inside PRoot.</li>
+              <li>One-tap installers inside Terminal Workbench fetch core build tools, Python packages, Go, and Rust toolchains on demand.</li>
+            </ul>
+          </article>
+
+          <article class="doc-article" id="doc-providers" data-keywords="kilo keyless gemini claude openai deepseek groq openrouter nvidia nim ollama models.dev">
+            <h2>AI Providers &amp; Free Models</h2>
+            <p>Start immediately with free keyless models on Kilo Gateway (<code>kilo-auto/free</code>), or connect your own keys for Gemini, Anthropic Claude, OpenAI (Chat Completions and Responses APIs), DeepSeek, Groq, OpenRouter, NVIDIA NIM, SambaNova, Cohere, Z.AI, OpenCode Zen, and custom OpenAI-compatible servers.</p>
+            <ul>
+              <li>Local servers such as Ollama and LM Studio run over loopback or LAN when Local Network Access is granted on Android 16+.</li>
+              <li>Use Sync models.dev in Settings to update provider metadata, context limits, and capability flags dynamically.</li>
+              <li>Prompt cache breakpoints, HTTP rate-limit cooldown tracking, and automatic retry backoff are handled across providers.</li>
+            </ul>
+          </article>
+
+          <article class="doc-article" id="doc-workspace" data-keywords="editor syntax highlighting monarch oniguruma astro kotlin rust jni tree-sitter git jgit">
+            <h2>Code Editor, Rust JNI &amp; Git</h2>
+            <p>The <code>:syntax-engine</code> module highlights over 80 languages and modern templates (<code>kt</code>, <code>java</code>, <code>rs</code>, <code>ts</code>, <code>tsx</code>, <code>astro</code>, <code>py</code>, <code>go</code>, <code>sql</code>) via Monarch and Oniguruma grammars.</p>
+            <p>The <code>:workspace-git</code> module ships a native Rust library (<code>libantigravity_workspace_rs.so</code>) built across all 4 ABIs (<code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86</code>, <code>x86_64</code>) providing tree-sitter Bash AST scanning, multi-pass fuzzy hunk patching, Starlark <code>.rules</code> evaluation, and parallel codebase search alongside full JGit branch, diff, and commit operations.</p>
+          </article>
+
+          <article class="doc-article" id="doc-browser" data-keywords="browser webview search research reader mode mcp streamable http sse">
+            <h2>Browser QA &amp; MCP Tools</h2>
+            <p>The embedded browser includes an address and search omnibox, console and network capture, compact DOM tree diffs, and Reader Mode text extraction paired with an in-app NanoHTTPD preview server for local sites.</p>
+            <p>Agent research tools (<code>web_search</code> and <code>web_fetch</code>) combine multiple search engines with reciprocal rank fusion directly inside the app. External MCP servers connect over Streamable HTTP or SSE with cycle-guarded pagination and fail-closed approval rules.</p>
+          </article>
+
+          <article class="doc-article" id="doc-build" data-keywords="build gradle apk keystore sign source rust ndk jdk">
+            <h2>Building &amp; Signing from Source</h2>
+            <p>Prerequisites: JDK 21, Android SDK (<code>compileSdk 36</code>, <code>minSdk 26</code>, <code>targetSdk 36</code>), Android NDK <code>28.0.13004108</code>, and Rust Android cross-targets only if rebuilding native <code>.so</code> binaries.</p>
+            <div class="code-block-wrap">
+              <div class="code-header">
+                <span>Run tests and build Debug APK</span>
+                <button type="button" class="copy-btn" data-copy="./gradlew testDebugUnitTest assembleDebug">Copy</button>
+              </div>
+              <pre><code>./gradlew testDebugUnitTest assembleDebug</code></pre>
+            </div>
+
+            <div class="code-block-wrap">
+              <div class="code-header">
+                <span>Build signed Release APK</span>
+                <button type="button" class="copy-btn" data-copy="BOTIX_KEYSTORE_PASSWORD=&quot;$(security find-generic-password -s botix-release-keystore -a botix-release -w)&quot; ./gradlew assembleRelease">Copy</button>
+              </div>
+              <pre><code>BOTIX_KEYSTORE_PASSWORD="$(security find-generic-password -s botix-release-keystore -a botix-release -w)" ./gradlew assembleRelease</code></pre>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="modules">
+      <div class="container">
+        <div class="section-head">
+          <h2>Architecture Modules</h2>
+          <p>Eight focused Gradle modules cleanly isolate Android UI, autonomous orchestration, provider networking, native terminals, workspaces, highlighting, and browser engines.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="modules-table">
+            <thead>
+              <tr>
+                <th>Module</th>
+                <th>Primary Responsibility</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>:app</code></td>
+                <td>Jetpack Compose Studio shell covering Mission, Code and Git, Terminal, Browser, Settings, and Device Setup.</td>
+              </tr>
+              <tr>
+                <td><code>:agent-kernel</code></td>
+                <td>Autonomous turn controller, parallel scheduler, subagent execution, policy gates, checkpoints, and compaction.</td>
+              </tr>
+              <tr>
+                <td><code>:llm-providers</code></td>
+                <td>Streaming SSE and REST adapters, URL normalization, prompt caching, rate-limit backoff, and <code>models.dev</code> catalog client.</td>
+              </tr>
+              <tr>
+                <td><code>:terminal-engine</code></td>
+                <td>Native <code>rustix</code> PTY JNI bridge, <code>proot-rs</code> Ubuntu 24.04 bootstrapper, DNS sync, and shell sanitization.</td>
+              </tr>
+              <tr>
+                <td><code>:workspace-git</code></td>
+                <td>POSIX and SAF filesystem layer, Rust AST/patch/search/Starlark JNI engine, and JGit diff/commit workflows.</td>
+              </tr>
+              <tr>
+                <td><code>:syntax-engine</code></td>
+                <td>Monarch and Oniguruma multi-language code highlighter supporting 80+ languages and web templates.</td>
+              </tr>
+              <tr>
+                <td><code>:browser-engine</code></td>
+                <td>WebView controller, DOM snapshot diffing, multi-engine web research, Reader Mode, and NanoHTTPD preview server.</td>
+              </tr>
+              <tr>
+                <td><code>:mcp-client</code></td>
+                <td>Model Context Protocol client over Streamable HTTP and SSE with persistent disk tool catalog caching.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Botix is licensed under <a href="https://github.com/algospider/Botix-Studio/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>. See <a href="https://github.com/algospider/Botix-Studio/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Third-Party Notices</a> for bundled open-source components.</p>
+      <p class="footer-note">Independent open-source project by <a href="https://github.com/algospider" target="_blank" rel="noopener noreferrer">Mohan Sharma (algospider)</a>.</p>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
