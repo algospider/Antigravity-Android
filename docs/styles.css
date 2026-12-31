@@ -681,6 +681,41 @@ code {
   display: none;
 }
 
+.guide-link {
+  margin-top: 16px;
+  font-size: 0.94rem;
+}
+
+.subpage-main {
+  padding: 40px 0 72px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.subpage-container {
+  max-width: 760px;
+}
+
+.breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 24px;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+}
+
+.breadcrumb a {
+  color: var(--text-secondary);
+}
+
+.subpage-main h1 {
+  margin: 0 0 16px;
+  font-size: clamp(1.9rem, 3vw, 2.5rem);
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
 .code-block-wrap {
   margin: 16px 0;
   max-width: 100%;

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Android Device Setup, Storage &amp; Signal 9 Fix — Botix Docs</title>
+  <meta name="description" content="Configure All-Files Access or App-Private POSIX storage, fix Android 12-16 Phantom Process Killer Signal 9 crashes, and tune Samsung OneUI, Xiaomi HyperOS, and Pixel battery rules for Botix." />
+  <link rel="canonical" href="https://algospider.github.io/Botix-Studio/setup/" />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="Android Device Setup, Storage &amp; Signal 9 Fix — Botix" />
+  <meta property="og:description" content="Configure storage, battery exemptions, and Android 12-16 child process limits for Botix Android IDE." />
+  <meta property="og:url" content="https://algospider.github.io/Botix-Studio/setup/" />
+  <meta property="og:image" content="https://algospider.github.io/Botix-Studio/assets/screenshots/agent.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="theme-color" content="#0B0C10" />
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../styles.css" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "headline": "Android Device Setup, Storage & Signal 9 Fix for Botix",
+        "description": "Configure storage, battery exemptions, and Android 12-16 Phantom Process Killer limits for Botix Android IDE.",
+        "author": { "@type": "Person", "name": "Mohan Sharma", "url": "https://github.com/algospider" },
+        "mainEntityOfPage": "https://algospider.github.io/Botix-Studio/setup/"
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          { "@type": "ListItem", "position": 1, "name": "Botix Home", "item": "https://algospider.github.io/Botix-Studio/" },
+          { "@type": "ListItem", "position": 2, "name": "Android Device Setup", "item": "https://algospider.github.io/Botix-Studio/setup/" }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../" aria-label="Botix home">
+        <svg class="brand-mark" width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="16" fill="#161822" stroke="#2E3448" stroke-width="2"/>
+          <path d="M21 18H35.5C40.75 18 44 20.8 44 25.1C44 28.1 42.2 30.3 39.4 31.3C42.9 32.2 45 34.8 45 38.4C45 43.2 41.3 46 35.6 46H21V18ZM27 29.4H34.4C37.1 29.4 38.6 28.1 38.6 26C38.6 23.9 37.1 22.7 34.4 22.7H27V29.4ZM27 41.2H35C38 41.2 39.5 39.9 39.5 37.6C39.5 35.3 38 34 35 34H27V41.2Z" fill="currentColor"/>
+          <circle cx="48" cy="16" r="4" fill="#34D399"/>
+        </svg>
+        <span class="brand-name">Botix</span>
+        <span class="version-pill">v2.2.0</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../#download">Download</a>
+        <a href="./" aria-current="page">Setup</a>
+        <a href="../terminal/">Terminal</a>
+        <a href="../providers/">Providers</a>
+        <a href="https://github.com/algospider/Botix-Studio" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light or dark theme">
+          <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+        <a class="nav-cta" href="https://github.com/algospider/Botix-Studio/releases/download/v2.2.0/Botix-v2.2.0-release.apk">Download APK</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="subpage-main">
+    <div class="container subpage-container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">Botix Home</a>
+        <span aria-hidden="true">/</span>
+        <span>Android Setup &amp; Permissions</span>
+      </nav>
+
+      <article class="doc-article">
+        <h1>Android Device Setup, Storage &amp; Signal 9 Fix</h1>
+        <p class="hero-lede">Botix includes an on-device Setup Guide that detects your Android API level and phone manufacturer so file access, Linux compiles, and local servers stay reliable.</p>
+
+        <h2>App-Private POSIX Storage vs Shared /sdcard</h2>
+        <p>Android mounts shared storage paths like <code>/sdcard</code> and <code>Downloads</code> via FUSE with <code>MS_NOEXEC</code> enabled and symlinks disabled. Build tools such as <code>npm</code>, <code>cargo</code>, <code>python -m venv</code>, and <code>./gradlew</code> fail when executables or symlinks live on <code>/sdcard</code>.</p>
+        <ul>
+          <li><strong>Recommended for compiles:</strong> Import any repository through Android's System Picker (SAF) into Botix's App-Private POSIX folder. No broad storage permission is required and builds run at full native speed.</li>
+          <li><strong>Direct /sdcard edits:</strong> Turn on All-Files Access in Android Settings when you want Botix and Ubuntu PRoot to inspect external folders directly.</li>
+        </ul>
+
+        <h2>Fixing Signal 9 ("Killed") on Android 12–16</h2>
+        <p>Android's Phantom Process Killer terminates heavy compiler trees when an app exceeds child-process CPU or process limits.</p>
+        <ul>
+          <li>Open Phone Settings, tap About phone, and tap Build number 7 times to enable Developer options.</li>
+          <li>Open Developer options and enable <strong>Disable child process restrictions</strong>.</li>
+        </ul>
+
+        <h2>OEM Battery &amp; Background Rules</h2>
+        <ul>
+          <li><strong>Samsung OneUI:</strong> Set App Battery to Unrestricted and add Botix under Device Care → Battery → Background usage limits → Never auto sleeping apps.</li>
+          <li><strong>Xiaomi HyperOS / MIUI:</strong> Enable Autostart in App Info, set Battery saver to No restrictions, and lock Botix in Recent Apps.</li>
+          <li><strong>Oppo / OnePlus / Realme (ColorOS / OxygenOS):</strong> Allow Background activity and Foreground activity in App Info, and lock Botix in Recent Apps.</li>
+          <li><strong>Vivo / iQOO (FuntouchOS / OriginOS):</strong> Allow High background power consumption and Autostart in iManager or App Info.</li>
+          <li><strong>Android 16+ Local Servers:</strong> Grant Local Network Access when connecting to Ollama, LM Studio, or LAN dev servers.</li>
+        </ul>
+
+        <p class="guide-link"><a href="../terminal/">Next: Ubuntu 24.04 PRoot Terminal Guide</a> · <a href="../">Back to Download</a></p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Botix is licensed under <a href="https://github.com/algospider/Botix-Studio/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>.</p>
+      <p class="footer-note"><a href="../">Home</a> · <a href="../terminal/">Terminal</a> · <a href="../providers/">Providers</a></p>
+    </div>
+  </footer>
+  <script src="../app.js" defer></script>
+</body>
+</html>

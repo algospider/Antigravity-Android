@@ -3,19 +3,68 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Botix — Android AI Coding Workspace, Linux Terminal &amp; Docs</title>
-  <meta name="description" content="Download Botix v2.2.0 APK and read documentation for the autonomous Android coding workspace with Kotlin agent kernel, Rust JNI engines, Ubuntu 24.04 PRoot terminal, JGit, and built-in browser QA." />
+  <title>Botix Android IDE — Autonomous Coding Studio, Linux Terminal &amp; APK Download</title>
+  <meta name="description" content="Download Botix v2.2.0 APK for Android. Autonomous Kotlin AI coding agent, Ubuntu 24.04 PRoot Linux terminal, Rust AST/patch/search engine, JGit, Monarch syntax highlighting, and WebView QA." />
+  <link rel="canonical" href="https://algospider.github.io/Botix-Studio/" />
+  <meta name="robots" content="index, follow" />
+  <meta name="author" content="Mohan Sharma" />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="Botix — Autonomous Android Coding Workspace" />
+  <meta property="og:title" content="Botix Android IDE — Autonomous Coding Studio &amp; Linux Terminal" />
   <meta property="og:description" content="On-device Kotlin agent kernel, Ubuntu 24.04 Linux terminal via proot-rs, native Rust search and patch engines, JGit, and WebView QA." />
   <meta property="og:url" content="https://algospider.github.io/Botix-Studio/" />
   <meta property="og:image" content="https://algospider.github.io/Botix-Studio/assets/screenshots/mission.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Botix Android IDE — Autonomous Coding Studio &amp; Linux Terminal" />
+  <meta name="twitter:description" content="Download Botix v2.2.0 APK with on-device Kotlin agent kernel, Ubuntu 24.04 PRoot terminal, Rust JNI engines, and JGit." />
+  <meta name="twitter:image" content="https://algospider.github.io/Botix-Studio/assets/screenshots/mission.png" />
   <meta name="theme-color" content="#0B0C10" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "Botix Android IDE",
+        "url": "https://algospider.github.io/Botix-Studio/",
+        "author": { "@type": "Person", "name": "Mohan Sharma", "url": "https://github.com/algospider" }
+      },
+      {
+        "@type": "SoftwareApplication",
+        "name": "Botix",
+        "alternateName": "Botix Studio",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Android 8.0+",
+        "softwareVersion": "2.2.0",
+        "downloadUrl": "https://github.com/algospider/Botix-Studio/releases/download/v2.2.0/Botix-v2.2.0-release.apk",
+        "fileSize": "35361054",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "url": "https://algospider.github.io/Botix-Studio/",
+        "codeRepository": "https://github.com/algospider/Botix-Studio",
+        "screenshot": [
+          "https://algospider.github.io/Botix-Studio/assets/screenshots/mission.png",
+          "https://algospider.github.io/Botix-Studio/assets/screenshots/editor.png",
+          "https://algospider.github.io/Botix-Studio/assets/screenshots/terminal.png",
+          "https://algospider.github.io/Botix-Studio/assets/screenshots/browser.png"
+        ],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Person",
+          "name": "Mohan Sharma",
+          "url": "https://github.com/algospider"
+        }
+      }
+    ]
+  }
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -197,6 +246,7 @@
               <li>On Samsung OneUI, add Botix to Never auto sleeping apps under Device Care. On Xiaomi HyperOS, enable Autostart and lock Botix in Recent Apps.</li>
               <li>If heavy compiles fail with Signal 9, enable Developer Options and turn on Disable child process restrictions (Android's Phantom Process Killer limit).</li>
             </ul>
+            <p class="guide-link"><a href="./setup/">Open dedicated Android setup &amp; OEM guide</a></p>
           </article>
 
           <article class="doc-article" id="doc-agent" data-keywords="agent kernel subagents loop tools checkpoints compression hooks starlark">
@@ -219,6 +269,7 @@
               <li>A Node network-interface compatibility preload keeps frameworks such as Vite, Astro, and Next.js running cleanly inside PRoot.</li>
               <li>One-tap installers inside Terminal Workbench fetch core build tools, Python packages, Go, and Rust toolchains on demand.</li>
             </ul>
+            <p class="guide-link"><a href="./terminal/">Open dedicated Ubuntu 24.04 PRoot terminal guide</a></p>
           </article>
 
           <article class="doc-article" id="doc-providers" data-keywords="kilo keyless gemini claude openai deepseek groq openrouter nvidia nim ollama models.dev">
@@ -229,6 +280,7 @@
               <li>Use Sync models.dev in Settings to update provider metadata, context limits, and capability flags dynamically.</li>
               <li>Prompt cache breakpoints, HTTP rate-limit cooldown tracking, and automatic retry backoff are handled across providers.</li>
             </ul>
+            <p class="guide-link"><a href="./providers/">Open dedicated AI providers &amp; keyless setup guide</a></p>
           </article>
 
           <article class="doc-article" id="doc-workspace" data-keywords="editor syntax highlighting monarch oniguruma astro kotlin rust jni tree-sitter git jgit">
