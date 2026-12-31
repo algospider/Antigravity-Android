@@ -49,6 +49,8 @@ data class TextGenerationParams(
     val reasoningLevel: ReasoningLevel = ReasoningLevel.OFF,
     val customHeaders: List<CustomHeader> = emptyList(),
     val customBody: List<CustomBody> = emptyList(),
+    val promptCacheKey: String? = null,
+    val allowPromptCacheWrite: Boolean = true,
 )
 
 @Serializable

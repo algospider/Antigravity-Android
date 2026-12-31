@@ -17,6 +17,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlin { jvmToolchain(21) }
@@ -25,6 +26,8 @@ android {
 }
 
 dependencies {
+    coreLibraryDesugaring(libs.desugar)
+
     implementation(project(":llm-providers"))
 
     implementation(libs.modelcontextprotocol.kotlin.sdk)
@@ -35,4 +38,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.tests.google.truth)
 }

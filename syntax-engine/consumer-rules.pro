@@ -1,0 +1,4 @@
+-keep class io.github.dingyi222666.monarch.** { *; }
+-keep class io.github.dingyi222666.regex.** { *; }
+-keep class org.joni.** { *; }
+-keep class org.jcodings.** { *; }

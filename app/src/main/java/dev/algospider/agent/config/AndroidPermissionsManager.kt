@@ -1,16 +1,18 @@
 package dev.algospider.agent.config
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import dev.algospider.agent.workspace.LocalStoragePaths
 
 data class PermissionStatusSnapshot(
@@ -175,7 +177,7 @@ object AndroidPermissionsManager {
     }
 
     fun createAppDetailsIntent(context: Context): Intent =
-        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
 
     fun createDeveloperOptionsIntent(context: Context): Intent {
         val dev = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
@@ -185,12 +187,38 @@ object AndroidPermissionsManager {
     fun createMediaPermissionsSettingsIntent(context: Context): Intent = createAppDetailsIntent(context)
 
     fun createAllFilesAccessIntent(context: Context): Intent =
-        LocalStoragePaths.createManageStorageIntent(context)
-            ?: Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        LocalStoragePaths.createManageStorageIntent(context) ?: createAppDetailsIntent(context)
+
+    fun openAllFilesAccessSettings(context: Context): Boolean =
+        LocalStoragePaths.safeLaunchManageStorageSettings(context)
+
+    fun launchIntentSafely(context: Context, intent: Intent, fallback: Intent? = null): Boolean {
+        val candidates = listOfNotNull(intent, fallback)
+        for (candidate in candidates) {
+            if (context !is Activity) {
+                candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started =
+                try {
+                    if (candidate.resolveActivity(context.packageManager) != null) {
+                        context.startActivity(candidate)
+                        true
+                    } else {
+                        false
+                    }
+                } catch (_: ActivityNotFoundException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+            if (started) return true
+        }
+        return false
+    }
 
     fun createBatteryOptimizationIntent(context: Context): Intent {
         val direct =
-            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:${context.packageName}".toUri())
         return if (direct.resolveActivity(context.packageManager) != null) {
             direct
         } else {
@@ -199,9 +227,5 @@ object AndroidPermissionsManager {
     }
 
     fun createNotificationSettingsIntent(context: Context): Intent =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        } else {
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        }
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
 }

@@ -33,7 +33,7 @@ fun Context.exportImage(activity: Activity, bitmap: Bitmap) {
             android.content.ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, "AI_${System.currentTimeMillis()}.png")
                 put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Antigravity")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Botix")
             }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         uri?.let {
@@ -57,7 +57,7 @@ fun Context.exportImageFile(activity: Activity, file: File) {
             android.content.ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Antigravity")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Botix")
             }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         uri?.let {

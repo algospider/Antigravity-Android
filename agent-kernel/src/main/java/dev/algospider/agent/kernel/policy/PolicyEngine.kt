@@ -1,21 +1,22 @@
 package dev.algospider.agent.kernel.policy
 
+import dev.algospider.agent.workspace.NativeWorkspaceBridge
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Port of gemini-cli `PolicyEngine` enhanced with Andee `TurnGuards` / `ShellPolicy`: evaluates tool calls across
- * ApprovalModes (DEFAULT, AUTO_EDIT, PLAN, YOLO), TurnOrigins (USER vs SUBAGENT vs UNTRUSTED vs SILENT), Plan Mode
- * markdown write allowlist, shell risk classification, MCP server wildcards (`mcp_<server>_*`), and persistent user
- * rules.
+ * Evaluates tool calls across ApprovalModes (DEFAULT, AUTO_EDIT, PLAN, YOLO), TurnOrigins (USER vs SUBAGENT vs UNTRUSTED
+ * vs SILENT), Plan Mode markdown write allowlist, shell risk classification, MCP server wildcards (`mcp_<server>_*`),
+ * and persistent user rules.
  */
 class PolicyEngine(
     initialMode: ApprovalMode = ApprovalMode.DEFAULT,
     private val persistentRulesFile: File? = null,
     private val plansDirProvider: () -> File? = { null },
     initialRules: List<PolicyRule> = emptyList(),
+    private val starlarkRulesProvider: () -> List<NativeWorkspaceBridge.StarlarkRuleFileInput> = { emptyList() },
 ) {
     private val json = Json {
         prettyPrint = true
@@ -81,7 +82,7 @@ class PolicyEngine(
     fun listRules(): List<PolicyRule> = rules.sortedByDescending { it.priority }
 
     fun evaluate(request: PolicyEvaluationRequest, turnOrigin: TurnOrigin = TurnOrigin.USER): PolicyEvaluationResult {
-        // 1. Origin guards (from Andee TurnGuards): non-negotiable regardless of mode.
+        // 1. Origin guards: non-negotiable regardless of mode.
         if (turnOrigin == TurnOrigin.SILENT_REVIEW && request.kind in setOf(ToolKind.EXECUTE, ToolKind.DELETE)) {
             return PolicyEvaluationResult(
                 decision = PolicyDecision.DENY,
@@ -117,12 +118,45 @@ class PolicyEngine(
         if (shellAnalysis?.isInteractiveGemini == true) {
             return PolicyEvaluationResult(
                 decision = PolicyDecision.DENY,
-                reason = "Do not invoke interactive gemini/antigravity sessions via shell; use native kernel commands.",
+                reason = "Do not invoke interactive agent CLI sessions via shell; use native kernel commands.",
                 riskTier = shellAnalysis.riskTier,
             )
         }
 
-        // 4. Explicit rule matching (highest priority first).
+        // 4. Starlark `.rules` execution policy evaluation (`.agent/rules/*.rules` + global rules).
+        if (request.kind == ToolKind.EXECUTE && !request.command.isNullOrBlank()) {
+            val starlarkFiles = starlarkRulesProvider()
+            val starlarkEval = NativeWorkspaceBridge.evaluateStarlarkRules(starlarkFiles, request.command)
+            if (starlarkEval != null && starlarkEval.ok && starlarkEval.matched) {
+                val starlarkDecision =
+                    when (starlarkEval.decision) {
+                        "forbidden" -> PolicyDecision.DENY
+                        "prompt" -> PolicyDecision.ASK_USER
+                        "allow" ->
+                            if (
+                                currentMode != ApprovalMode.YOLO &&
+                                    shellAnalysis != null &&
+                                    (shellAnalysis.riskTier == ShellCommandAnalyzer.RiskTier.CRITICAL ||
+                                        shellAnalysis.hasDangerousFlags)
+                            ) {
+                                PolicyDecision.ASK_USER
+                            } else {
+                                PolicyDecision.ALLOW
+                            }
+                        else -> null
+                    }
+                if (starlarkDecision != null) {
+                    val matchedPrefixText = starlarkEval.matchedRules.joinToString("; ") { it.prefix.joinToString(" ") }
+                    return PolicyEvaluationResult(
+                        decision = starlarkDecision,
+                        reason = starlarkEval.justification ?: "Matched Starlark execution rule ($matchedPrefixText)",
+                        riskTier = shellAnalysis?.riskTier,
+                    )
+                }
+            }
+        }
+
+        // 5. Explicit rule matching (highest priority first).
         val matchingRule =
             rules
                 .asSequence()
@@ -388,8 +422,13 @@ class PolicyEngine(
         shellAnalysis: ShellCommandAnalyzer.CommandAnalysis?,
     ): String? {
         if (request.kind == ToolKind.EXECUTE && !request.command.isNullOrBlank()) {
-            val prefix = ShellCommandAnalyzer.safePrefixForAllowlist(request.command) ?: return null
-            return "shell:$prefix"
+            val prefix = ShellCommandAnalyzer.safePrefixForAllowlist(request.command)
+            if (prefix != null) return "shell:$prefix"
+            val canonical = shellAnalysis?.canonicalApprovalKey?.takeIf { it.isNotBlank() } ?: return null
+            if (!shellAnalysis.hasDangerousFlags && !shellAnalysis.isOpaque && shellAnalysis.segments.size <= 1) {
+                return "shell:$canonical"
+            }
+            return null
         }
         if (request.mcpServerName != null) {
             return "mcp:${request.mcpServerName}:${request.toolName}"

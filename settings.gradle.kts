@@ -1,4 +1,4 @@
-rootProject.name = "Antigravity"
+rootProject.name = "Botix"
 
 pluginManagement {
     repositories {
@@ -34,4 +34,5 @@ include(
     ":terminal-engine",
     ":browser-engine",
     ":workspace-git",
+    ":syntax-engine",
 )

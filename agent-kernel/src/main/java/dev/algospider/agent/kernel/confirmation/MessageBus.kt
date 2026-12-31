@@ -9,6 +9,8 @@ import dev.algospider.agent.kernel.policy.PolicyRuleSource
 import dev.algospider.agent.kernel.policy.ShellCommandAnalyzer
 import dev.algospider.agent.kernel.policy.ToolKind
 import dev.algospider.agent.kernel.policy.TurnOrigin
+import dev.algospider.agent.workspace.NativeWorkspaceBridge
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
@@ -51,6 +53,10 @@ sealed interface ConfirmationUiDetails {
         val rootCommands: List<String>,
         val riskTier: ShellCommandAnalyzer.RiskTier,
         val isBackground: Boolean = false,
+        val allowPrefixPreview: String? = null,
+        val isOpaque: Boolean = false,
+        val hasRedirection: Boolean = false,
+        val hasCommandSubstitution: Boolean = false,
     ) : ConfirmationUiDetails
 
     data class Mcp(
@@ -116,8 +122,8 @@ sealed interface BusMessage {
 }
 
 /**
- * Port of gemini-cli `MessageBus`: mediates policy checks, interactive confirmations, persisted policy updates, and
- * safe untrusted subagent derived buses (`derive`).
+ * Mediates policy checks, interactive confirmations, persisted policy updates, and safe untrusted subagent derived
+ * buses (`derive`).
  */
 class MessageBus(
     val policyEngine: PolicyEngine,
@@ -125,6 +131,7 @@ class MessageBus(
     val subagentName: String? = null,
     val turnOrigin: TurnOrigin = TurnOrigin.USER,
     private val allowedToolNamesForDerived: Set<String>? = null,
+    private val rulesAmendFileProvider: () -> File? = { null },
 ) {
     private val _events = MutableSharedFlow<BusMessage>(extraBufferCapacity = 64)
     val events: SharedFlow<BusMessage> = _events.asSharedFlow()
@@ -138,6 +145,7 @@ class MessageBus(
             subagentName = subagentName,
             turnOrigin = TurnOrigin.SUBAGENT,
             allowedToolNamesForDerived = allowedTools,
+            rulesAmendFileProvider = rulesAmendFileProvider,
         )
 
     suspend fun requestConfirmation(
@@ -268,6 +276,26 @@ class MessageBus(
                         description = "Saved user approval for ${cmdPrefix ?: request.toolName}",
                     )
                 policyEngine.addRule(rule, persist = true)
+                if (cmdPrefix != null) {
+                    val rulesFile = rulesAmendFileProvider()
+                    if (rulesFile != null) {
+                        val tokens = cmdPrefix.split(' ').filter { it.isNotBlank() }
+                        val amended = NativeWorkspaceBridge.appendAllowRuleToFile(rulesFile.absolutePath, tokens)
+                        if (amended == null) {
+                            // Kotlin fallback when host native lib is unavailable.
+                            runCatching {
+                                rulesFile.parentFile?.mkdirs()
+                                val quoted = tokens.joinToString(", ") { "\"${it.replace("\"", "\\\"")}\"" }
+                                val line = "prefix_rule(pattern=[$quoted], decision=\"allow\")"
+                                val cur = if (rulesFile.isFile) rulesFile.readText() else ""
+                                if (cur.lines().none { it.trim() == line }) {
+                                    val prefixNewline = if (cur.isNotEmpty() && !cur.endsWith("\n")) "\n" else ""
+                                    rulesFile.appendText("$prefixNewline$line\n")
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             ConfirmationOutcome.PROCEED_ALWAYS_MCP_SERVER -> {

@@ -4,8 +4,11 @@ package dev.algospider.agent.kernel
 
 import com.google.common.truth.Truth.assertThat
 import dev.algospider.agent.browser.BrowserUiState
+import dev.algospider.agent.kernel.core.GeminiChat
 import dev.algospider.agent.kernel.core.GeminiEvent
 import dev.algospider.agent.kernel.core.Turn
+import dev.algospider.agent.kernel.policy.ApprovalMode
+import dev.algospider.agent.kernel.services.ModelRouterService
 import dev.algospider.agent.llm.core.MessageRole
 import dev.algospider.agent.llm.core.TokenUsage
 import dev.algospider.agent.llm.models.ImageGenerationResult
@@ -29,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -366,4 +370,250 @@ class CoreStabilityRegressionTest {
             assertThat(finalMission.statusLabel).isEqualTo("Completed")
             assertThat(generateCalls.get()).isEqualTo(0)
         }
+
+    @Test
+    fun `autonomous mode triggers GoalReviewer continuation and async SessionTitleGenerator`() = runBlocking {
+        val ws = tempFolder.newFolder("ws_goal")
+        val repoDir = tempFolder.newFolder("repo_goal")
+        val reviewCalls = AtomicInteger(0)
+
+        val (kernel, repo, seenRequests) =
+            buildKernel(
+                workspaceDir = ws,
+                repoDir = repoDir,
+                onStream = { attempt, _ ->
+                    when (attempt) {
+                        0 -> listOf(toolChunk("s0", "sh0", "run_shell_command", """{"command":"echo step1"}"""))
+                        1 -> listOf(textChunk("s1", "First attempt finished."))
+                        2 -> listOf(toolChunk("s2", "sh1", "run_shell_command", """{"command":"echo verify"}"""))
+                        else -> listOf(textChunk("s3", "All requirements verified and passing."))
+                    }
+                },
+                onGenerate = { _, messages ->
+                    val combined =
+                        messages
+                            .flatMap { it.parts }
+                            .filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("\n") { it.text }
+                    val replyText =
+                        when {
+                            combined.contains("three to five word") -> "Title: \"Verify App.kt build.\""
+                            combined.contains("independent reviewer") -> {
+                                val round = reviewCalls.incrementAndGet()
+                                if (round == 1) {
+                                    """{"verdict":"continue","reason":"Verification command not run yet","next_step":"Run echo verify"}"""
+                                } else {
+                                    """{"verdict":"done","reason":"Observed echo verify output"}"""
+                                }
+                            }
+                            else -> """{"status":"ok"}"""
+                        }
+                    MessageChunk(
+                        id = "gen-$combined",
+                        model = "fake-model",
+                        choices =
+                            listOf(
+                                UIMessageChoice(
+                                    index = 0,
+                                    delta = null,
+                                    message =
+                                        UIMessage(
+                                            role = MessageRole.ASSISTANT,
+                                            parts = listOf(UIMessagePart.Text(replyText)),
+                                        ),
+                                    finishReason = "stop",
+                                )
+                            ),
+                    )
+                },
+            )
+
+        val mission = repo.createMission(workspaceId = "ws_auto", mode = AgentMode.AUTONOMOUS)
+        kernel.startTurn(
+            mission.id,
+            "Please help me verify the entire build and write tests for App.kt cleanly",
+            emptyList(),
+            emptyList(),
+            autoConfig(mode = AgentMode.AUTONOMOUS),
+        )
+        awaitTurnDone(repo, mission.id)
+        withTimeout(3_000) {
+            while (repo.getMission(mission.id)?.title != "Verify App.kt build") {
+                delay(25)
+            }
+        }
+
+        val finalMission = repo.getMission(mission.id)!!
+        assertThat(finalMission.statusLabel).isEqualTo("Completed")
+        assertThat(finalMission.title).isEqualTo("Verify App.kt build")
+        assertThat(reviewCalls.get()).isEqualTo(2)
+        assertThat(seenRequests.size).isAtLeast(4)
+        val nudges = seenRequests[2].flatMap { it.parts }.joinToString("\n") { it.toString() }
+        assertThat(nudges).contains("Autonomous goal review found unfinished or unverified work")
+    }
+
+    @Test
+    fun `turn strips harmony control token noise while keeping valid reasoning and update_todos alias`() {
+        val turn = Turn("prompt-sanitize")
+        turn.consumeChunk(
+            MessageChunk(
+                id = "c-harm",
+                model = "fake-model",
+                choices =
+                    listOf(
+                        UIMessageChoice(
+                            index = 0,
+                            delta =
+                                UIMessage(
+                                    role = MessageRole.ASSISTANT,
+                                    parts =
+                                        listOf(
+                                            UIMessagePart.Reasoning(
+                                                "◀ <|constrain|>assistant to=browser_console_logs<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"level\">ERROR</rfl:parameter>"
+                                            ),
+                                            UIMessagePart.Text("Checked logs cleanly."),
+                                        ),
+                                ),
+                            message = null,
+                            finishReason = "stop",
+                        )
+                    ),
+            )
+        )
+        val finished = turn.finalizeStream() as GeminiEvent.Finished
+        assertThat(finished.reasoningText).isEmpty()
+        assertThat(finished.assistantText).isEqualTo("Checked logs cleanly.")
+
+        val ws = tempFolder.newFolder("ws_sanitize")
+        val repair =
+            dev.algospider.agent.kernel.scheduler.ToolInputRepairer.repair(
+                dev.algospider.agent.kernel.scheduler.PendingToolCall(
+                    callId = "tc1",
+                    toolName = "update_todos",
+                    argsJson = """{"todos":[]}""",
+                    parsedArgs = kotlinx.serialization.json.buildJsonObject {},
+                ),
+                dev.algospider.agent.kernel.tools.CoreToolRegistrar.buildDefaultRegistry(
+                    agentRegistry = dev.algospider.agent.kernel.agents.AgentRegistry({ ws }, null),
+                    executorFactory = { error("unused") },
+                ),
+            )
+        assertThat(repair.resolvedTool?.name).isEqualTo("write_todos")
+    }
+
+    @Test
+    fun `step limit exhaustion synthesizes grounded wrap-up summary instead of generic fallback`() = runBlocking {
+        val ws = tempFolder.newFolder("ws_wrap")
+        val repoDir = tempFolder.newFolder("repo_wrap")
+        File(ws, "notes.txt").writeText("hello")
+
+        val (kernel, repo, _) =
+            buildKernel(
+                workspaceDir = ws,
+                repoDir = repoDir,
+                onStream = { attempt, _ ->
+                    listOf(toolChunk("t-$attempt", "rf-$attempt", "read_file", """{"file_path":"notes.txt"}"""))
+                },
+                onGenerate = { _, messages ->
+                    val prompt =
+                        messages
+                            .flatMap { it.parts }
+                            .filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("\n") { it.text }
+                    val reply =
+                        if (prompt.contains("step budget")) {
+                            "### Completed Summary\n- Read `notes.txt` across $prompt"
+                        } else {
+                            "Summary Note"
+                        }
+                    MessageChunk(
+                        id = "g-wrap",
+                        model = "fake-model",
+                        choices =
+                            listOf(
+                                UIMessageChoice(
+                                    index = 0,
+                                    delta = null,
+                                    message =
+                                        UIMessage(
+                                            role = MessageRole.ASSISTANT,
+                                            parts = listOf(UIMessagePart.Text(reply)),
+                                        ),
+                                    finishReason = "stop",
+                                )
+                            ),
+                    )
+                },
+            )
+
+        val mission = repo.createMission(workspaceId = "ws_wrap", mode = AgentMode.FAST)
+        val cfg = autoConfig().copy(maxSteps = 2)
+        kernel.startTurn(mission.id, "Read workspace files", emptyList(), emptyList(), cfg)
+        awaitTurnDone(repo, mission.id)
+
+        val done = repo.getMission(mission.id)!!
+        val finalNarrative =
+            done.timeline.filterIsInstance<TimelineEntry.NarrativeEntry>().lastOrNull()?.markdown.orEmpty()
+        assertThat(finalNarrative).doesNotContain("Completed requested workflow.")
+        assertThat(finalNarrative).contains("Completed Summary")
+    }
+
+    @Test
+    fun `persistent 429 switches to fallback model after primary retry exhaustion`() = runBlocking {
+        val seenModels = mutableListOf<String>()
+        val fakeProvider =
+            object : Provider<ProviderSetting> {
+                override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
+
+                override suspend fun generateText(
+                    providerSetting: ProviderSetting,
+                    messages: List<UIMessage>,
+                    params: TextGenerationParams,
+                ): MessageChunk = textChunk("ok", "fallback ok")
+
+                override suspend fun streamText(
+                    providerSetting: ProviderSetting,
+                    messages: List<UIMessage>,
+                    params: TextGenerationParams,
+                ): Flow<MessageChunk> = flow {
+                    seenModels += params.model.modelId
+                    if (params.model.modelId == "primary-model") {
+                        throw RuntimeException("HTTP 429 Too Many Requests")
+                    }
+                    emit(textChunk("fb-1", "Recovered on fallback model."))
+                }
+
+                override suspend fun generateImage(
+                    providerSetting: ProviderSetting,
+                    params: ImageGenerationParams,
+                ): ImageGenerationResult = error("unused")
+            }
+
+        val router =
+            ModelRouterService(
+                primaryProvider = ProviderSetting.OpenAI(name = "Primary", apiKey = "k1"),
+                primaryModel = Model(modelId = "primary-model", displayName = "Primary"),
+                fallbackProvider = ProviderSetting.OpenAI(name = "Fallback", apiKey = "k2"),
+                fallbackModel = Model(modelId = "fallback-model", displayName = "Fallback"),
+            )
+        val chat = GeminiChat(providerResolver = { fakeProvider }, modelRouter = router)
+        val events =
+            chat
+                .sendMessageStream(
+                    promptId = "p-429-fallback",
+                    userTurn =
+                        dev.algospider.agent.kernel.context.HistoryTurn(
+                            role = dev.algospider.agent.kernel.context.TurnRole.USER,
+                            parts = listOf(dev.algospider.agent.kernel.context.HistoryPart.Text("hello")),
+                            isUserTurnBoundary = true,
+                        ),
+                    approvalMode = ApprovalMode.YOLO,
+                    maxAttempts = 2,
+                )
+                .toList()
+
+        assertThat(seenModels).containsExactly("primary-model", "primary-model", "fallback-model").inOrder()
+        assertThat(events.filterIsInstance<GeminiEvent.Finished>().single().assistantText)
+            .contains("Recovered on fallback model.")
+    }
 }

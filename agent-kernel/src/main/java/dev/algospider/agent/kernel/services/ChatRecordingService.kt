@@ -29,12 +29,16 @@ sealed interface SessionLogRecord {
         val compressedHistory: List<HistoryTurn>,
         val timestampMs: Long = System.currentTimeMillis(),
     ) : SessionLogRecord
+
+    @Serializable
+    data class RewindTruncate(val keepUserTurns: Int, val timestampMs: Long = System.currentTimeMillis()) :
+        SessionLogRecord
 }
 
 /**
- * Port of gemini-cli `ChatRecordingService`: appends every complete turn & tool call/response incrementally to JSONL so
- * restart recovery restores exact tool history (fixing the old kernel's `rebuildLlmHistory` tool amnesia), plus repairs
- * dangling interrupted tool calls seamlessly via [HistoryHardening.repairInterruptedHistory].
+ * Append-only session transcript recorder with `$rewindTo` delta support: writes every complete turn, compaction
+ * snapshot, and rewind event to JSONL so crash/restart recovery restores exact tool history while supporting
+ * deterministic conversation time-travel and mission forking.
  */
 class ChatRecordingService(private val sessionFile: File) {
     private val json = Json {
@@ -53,8 +57,24 @@ class ChatRecordingService(private val sessionFile: File) {
     }
 
     @Synchronized
+    fun recordRewind(keepUserTurns: Int) {
+        appendRecord(SessionLogRecord.RewindTruncate(keepUserTurns = keepUserTurns.coerceAtLeast(0)))
+    }
+
+    @Synchronized
     fun recordMetadata(metadata: RecordedSessionMetadata) {
         appendRecord(SessionLogRecord.MetadataPatch(metadata))
+    }
+
+    @Synchronized
+    fun copyPrefixTo(keepUserTurns: Int, targetSessionFile: File) {
+        val (turns, meta) = loadRecoveredSession()
+        val sliced = sliceUserTurns(turns, keepUserTurns)
+        val dest = ChatRecordingService(targetSessionFile)
+        targetSessionFile.parentFile?.mkdirs()
+        targetSessionFile.writeText("")
+        sliced.forEach { dest.recordTurn(it) }
+        if (meta != null) dest.recordMetadata(meta)
     }
 
     @Synchronized
@@ -72,6 +92,11 @@ class ChatRecordingService(private val sessionFile: File) {
                     turns.clear()
                     turns.addAll(parsed.compressedHistory)
                 }
+                is SessionLogRecord.RewindTruncate -> {
+                    val sliced = sliceUserTurns(turns, parsed.keepUserTurns)
+                    turns.clear()
+                    turns.addAll(sliced)
+                }
                 is SessionLogRecord.MetadataPatch -> latestMeta = parsed.metadata
             }
         }
@@ -83,6 +108,22 @@ class ChatRecordingService(private val sessionFile: File) {
         runCatching {
             sessionFile.parentFile?.mkdirs()
             sessionFile.appendText(json.encodeToString<SessionLogRecord>(record) + "\n")
+        }
+    }
+
+    companion object {
+        fun sliceUserTurns(turns: List<HistoryTurn>, keepUserTurns: Int): List<HistoryTurn> {
+            if (keepUserTurns <= 0) return emptyList()
+            var seen = 0
+            val out = mutableListOf<HistoryTurn>()
+            for (t in turns) {
+                if (t.isUserTurnBoundary) {
+                    if (seen >= keepUserTurns) break
+                    seen++
+                }
+                out.add(t)
+            }
+            return out
         }
     }
 }

@@ -30,6 +30,7 @@ class MissionRepository(contextDir: File) {
         workspaceId: String,
         title: String = "New Mission",
         mode: AgentMode = AgentMode.PLANNING,
+        contextWindowLimit: Int = 200_000,
     ): MissionRecord {
         val record =
             MissionRecord(
@@ -37,6 +38,7 @@ class MissionRepository(contextDir: File) {
                 workspaceId = workspaceId,
                 title = title,
                 mode = mode,
+                contextWindowLimit = contextWindowLimit.coerceAtLeast(1),
             )
         upsert(record, persist = true)
         return record
@@ -102,9 +104,42 @@ class MissionRepository(contextDir: File) {
         val files = storeDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return emptyList()
         return files
             .mapNotNull { file ->
-                runCatching { json.decodeFromString<MissionRecord>(file.readText()).copy(isRunning = false) }
-                    .getOrNull()
+                runCatching { sanitizeLoadedMission(json.decodeFromString<MissionRecord>(file.readText())) }.getOrNull()
             }
             .sortedByDescending { it.updatedAt }
+    }
+
+    private fun sanitizeLoadedMission(record: MissionRecord): MissionRecord {
+        var hadInterruptedStream = false
+        val cleanedTimeline =
+            record.timeline.map { entry ->
+                when {
+                    entry is TimelineEntry.ReasoningEntry && entry.isStreaming -> {
+                        hadInterruptedStream = true
+                        entry.copy(isStreaming = false)
+                    }
+                    entry is TimelineEntry.NarrativeEntry && entry.isStreaming -> {
+                        hadInterruptedStream = true
+                        entry.copy(isStreaming = false)
+                    }
+                    entry is TimelineEntry.ToolStepEntry && entry.status == ToolStepStatus.RUNNING -> {
+                        hadInterruptedStream = true
+                        entry.copy(status = ToolStepStatus.ERROR, summary = "${entry.summary} (interrupted)")
+                    }
+                    else -> entry
+                }
+            }
+        val activeStatus =
+            if (
+                record.isRunning ||
+                    hadInterruptedStream ||
+                    record.statusLabel == "Thinking..." ||
+                    record.statusLabel == "Responding..."
+            ) {
+                "Interrupted"
+            } else {
+                record.statusLabel
+            }
+        return record.copy(isRunning = false, statusLabel = activeStatus, timeline = cleanedTimeline)
     }
 }

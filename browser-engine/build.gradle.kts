@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ktfmt)
 }
 
@@ -24,8 +25,13 @@ android {
 }
 
 dependencies {
+    api(project(":workspace-git"))
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.okhttp)
+    implementation(libs.jsoup)
     implementation(libs.nanohttpd)
 
     testImplementation(libs.junit)

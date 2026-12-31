@@ -33,8 +33,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,6 +41,7 @@ import dev.algospider.agent.kernel.ArtifactKind
 import dev.algospider.agent.kernel.ArtifactRecord
 import dev.algospider.agent.ui.mission.MarkdownBlockRenderer
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
+import dev.algospider.agent.ui.theme.rememberCopyToClipboard
 
 @Composable
 fun ArtifactsPane(
@@ -54,7 +53,7 @@ fun ArtifactsPane(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAntigravityColors.current
-    val clipboard = LocalClipboardManager.current
+    val copyToClipboard = rememberCopyToClipboard()
     val current = selectedArtifact ?: artifacts.lastOrNull()
 
     Column(modifier = modifier.fillMaxSize().background(colors.canvas)) {
@@ -110,21 +109,28 @@ fun ArtifactsPane(
         if (current == null) {
             Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(20.dp),
                     color = colors.card,
-                    border = BorderStroke(1.dp, colors.border),
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.25f)),
                 ) {
                     Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.AutoAwesome,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(28.dp),
-                        )
+                        Box(
+                            modifier =
+                                Modifier.size(56.dp)
+                                    .background(colors.accentMuted, androidx.compose.foundation.shape.CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
                         Text(
                             text = "No Mission Artifacts Yet",
                             style = MaterialTheme.typography.titleMedium,
@@ -177,7 +183,7 @@ fun ArtifactsPane(
                             color = colors.foreground,
                         )
                     }
-                    IconButton(onClick = { clipboard.setText(AnnotatedString(current.markdown)) }) {
+                    IconButton(onClick = { copyToClipboard(current.markdown) }) {
                         Icon(
                             imageVector = Icons.Outlined.ContentCopy,
                             contentDescription = "Copy Artifact Markdown",

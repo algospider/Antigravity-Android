@@ -18,3 +18,4 @@ target/
 *.jks
 *.p12
 release-signing.properties
+promo-video/

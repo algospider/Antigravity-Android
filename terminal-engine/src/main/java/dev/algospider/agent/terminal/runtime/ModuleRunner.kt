@@ -48,7 +48,12 @@ object ModuleRunner {
         val settingsFile = listOf(settingsKts, settingsGroovy).firstOrNull { it.isFile }
         val hasWrapper = File(workspaceRoot, "gradlew").isFile
         if (settingsFile != null) {
-            val runnerPrefix = if (hasWrapper) "chmod +x ./gradlew && ./gradlew" else "gradle"
+            val runnerPrefix =
+                when {
+                    hasWrapper && TerminalStoragePolicy.isSharedFusePath(workspaceRoot.absolutePath) -> "sh ./gradlew"
+                    hasWrapper -> "chmod +x ./gradlew && ./gradlew"
+                    else -> "gradle"
+                }
             val text = runCatching { settingsFile.readText() }.getOrDefault("")
             val modules = GRADLE_INCLUDE_REGEX.findAll(text).map { it.groupValues[1] }.distinct().toList()
             out +=

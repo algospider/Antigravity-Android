@@ -14,7 +14,7 @@ data class TopicTransition(
     val timestampMs: Long = System.currentTimeMillis(),
 )
 
-/** Port of gemini-cli `TopicState`: tracks active chapter narration and strategic intent. */
+/** Tracks active chapter narration and strategic intent. */
 class TopicState(initialTitle: String = "", initialIntent: String = "") {
     @Volatile
     var currentTitle: String = initialTitle
@@ -92,8 +92,7 @@ data class TrackerTask(
 )
 
 /**
- * Port of gemini-cli `TrackerService`: persistent dependency-aware task & epic tracker with cycle detection cleanly
- * complementing `write_todos`.
+ * Persistent dependency-aware task & epic tracker with cycle detection cleanly complementing `write_todos`.
  */
 class TrackerService(private val trackerDir: File) {
     private val json = Json {

@@ -4,23 +4,22 @@ package dev.algospider.agent.llm.providers.providers.openai
 
 import android.util.Log
 import dev.algospider.agent.llm.core.MessageRole
+import dev.algospider.agent.llm.core.PromptCachePolicy
 import dev.algospider.agent.llm.core.ProviderUrlNormalizer
 import dev.algospider.agent.llm.core.ReasoningLevel
-import dev.algospider.agent.llm.core.TokenUsage
 import dev.algospider.agent.llm.models.MessageChunk
 import dev.algospider.agent.llm.models.UIMessage
 import dev.algospider.agent.llm.models.UIMessageChoice
 import dev.algospider.agent.llm.models.UIMessagePart
 import dev.algospider.agent.llm.models.encodeBase64
 import dev.algospider.agent.llm.providers.BuiltInTools
-import dev.algospider.agent.llm.providers.Model
 import dev.algospider.agent.llm.providers.ModelAbility
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.llm.providers.TextGenerationParams
 import dev.algospider.agent.llm.providers.mergeCustomBody
 import dev.algospider.agent.llm.providers.providers.PartGroup
 import dev.algospider.agent.llm.providers.providers.groupPartsByToolBoundary
-import dev.algospider.agent.llm.providers.registry.ModelRegistry
+import dev.algospider.agent.llm.providers.providers.shared.SseStreamRunner
 import dev.algospider.agent.llm.providers.toHeaders
 import dev.algospider.agent.llm.streaming.KeyRoulette
 import dev.algospider.agent.llm.streaming.await
@@ -29,9 +28,7 @@ import dev.algospider.agent.llm.streaming.json
 import dev.algospider.agent.llm.streaming.jsonObjectOrNull
 import dev.algospider.agent.llm.streaming.jsonPrimitiveOrNull
 import kotlin.uuid.ExperimentalUuidApi
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.datetime.Clock
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonObject
@@ -41,7 +38,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -52,10 +48,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.sse.EventSource
-import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 
 private const val TAG = "ResponseAPI"
 
@@ -66,94 +58,123 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): MessageChunk {
-        val requestBody =
-            buildRequestBody(providerSetting = providerSetting, messages = messages, params = params, stream = false)
         val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
         val apiKey = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-        val reqBuilder =
-            Request.Builder()
-                .url("$normalizedBaseUrl/responses")
-                .headers(params.customHeaders.toHeaders())
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                .addHeader("Content-Type", "application/json")
-                .configureReferHeaders(normalizedBaseUrl)
-        if (apiKey.isNotBlank()) {
-            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+        var lastErrorMsg = "Unknown Responses API error"
+        for (compatLevel in 0..1) {
+            val requestBody =
+                buildRequestBody(
+                    providerSetting = providerSetting,
+                    messages = messages,
+                    params = params,
+                    stream = false,
+                    compatStripLevel = compatLevel,
+                )
+            val reqBuilder =
+                Request.Builder()
+                    .url("$normalizedBaseUrl/responses")
+                    .headers(params.customHeaders.toHeaders())
+                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                    .addHeader("Content-Type", "application/json")
+                    .configureReferHeaders(normalizedBaseUrl)
+            if (apiKey.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            }
+            val request = reqBuilder.build()
+
+            Log.i(TAG, "generateText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
+
+            val response = client.newCall(request).await()
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                lastErrorMsg = "Failed to get response: ${response.code} $bodyStr"
+                if (compatLevel == 0 && response.code in listOf(400, 422) && shouldRetryWithCompatStrip(bodyStr)) {
+                    continue
+                }
+                throw Exception(lastErrorMsg)
+            }
+
+            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+            return parseResponseOutput(bodyJson)
         }
-        val request = reqBuilder.build()
-
-        Log.i(TAG, "generateText: ${json.encodeToString(requestBody)}")
-
-        val response = client.newCall(request).await()
-        if (!response.isSuccessful) {
-            throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
-        }
-
-        val bodyStr = response.body?.string() ?: ""
-        Log.i(TAG, "generateText: $bodyStr")
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-        val output = parseResponseOutput(bodyJson)
-
-        return output
+        throw Exception(lastErrorMsg)
     }
 
     override suspend fun streamText(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): Flow<MessageChunk> = callbackFlow {
-        val requestBody =
-            buildRequestBody(providerSetting = providerSetting, messages = messages, params = params, stream = true)
+    ): Flow<MessageChunk> {
         val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
         val apiKey = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-        val reqBuilder =
-            Request.Builder()
-                .url("$normalizedBaseUrl/responses")
-                .headers(params.customHeaders.toHeaders())
-                .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                .configureReferHeaders(normalizedBaseUrl)
-        if (apiKey.isNotBlank()) {
-            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-        }
-        val request = reqBuilder.build()
-
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
-
-        val listener =
-            object : EventSourceListener() {
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                    if (data == "[DONE]") {
-                        close()
-                        return
-                    }
-                    Log.d(TAG, "onEvent: $id/$type $data")
-                    val json = json.parseToJsonElement(data).jsonObject
-                    val chunk = parseResponseDelta(json)
-                    if (chunk != null) {
-                        trySend(chunk)
-                    }
-                    if (type == "response.completed") {
-                        close()
-                    }
+        return SseStreamRunner.runWithCompatRetries(
+            client = client,
+            maxCompatLevel = 1,
+            providerIdForCooldown = providerSetting.id.toString(),
+            apiKeyUsed = apiKey,
+            buildRequest = { compatLevel ->
+                val requestBody =
+                    buildRequestBody(
+                        providerSetting = providerSetting,
+                        messages = messages,
+                        params = params,
+                        stream = true,
+                        compatStripLevel = compatLevel,
+                    )
+                val reqBuilder =
+                    Request.Builder()
+                        .url("$normalizedBaseUrl/responses")
+                        .headers(params.customHeaders.toHeaders())
+                        .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                        .configureReferHeaders(normalizedBaseUrl)
+                if (apiKey.isNotBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $apiKey")
                 }
-
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                    Log.w(TAG, "onFailure: ${failure.message}")
-                    close(failure)
+                reqBuilder.build()
+            },
+            onSseEvent = { _, _, _, type, data, emitChunk, complete, _, _ ->
+                if (data.trim() == "[DONE]") {
+                    complete()
+                    return@runWithCompatRetries
                 }
-
-                override fun onClosed(eventSource: EventSource) {
-                    close()
+                val parsed =
+                    runCatching { json.parseToJsonElement(data).jsonObjectOrNull }.getOrNull()
+                        ?: return@runWithCompatRetries
+                val chunk =
+                    runCatching { parseResponseDelta(parsed) }
+                        .onFailure { Log.w(TAG, "parseResponseDelta skipped: ${it.message}") }
+                        .getOrNull()
+                if (chunk != null) {
+                    emitChunk(chunk)
                 }
-            }
+                if (type == "response.completed") {
+                    complete()
+                }
+            },
+            shouldRetryHttpFailure = { compatLevel, emittedAnyChunk, statusCode, failure ->
+                !emittedAnyChunk &&
+                    compatLevel == 0 &&
+                    statusCode in listOf(400, 422) &&
+                    shouldRetryWithCompatStrip(failure.message.orEmpty())
+            },
+        )
+    }
 
-        val eventSource = EventSources.createFactory(client).newEventSource(request, listener)
-
-        awaitClose {
-            println("[awaitClose] 关闭eventSource ")
-            eventSource.cancel()
-        }
+    private fun shouldRetryWithCompatStrip(errorText: String): Boolean {
+        val low = errorText.lowercase()
+        return low.contains("unsupported") ||
+            low.contains("unknown") ||
+            low.contains("unrecognized") ||
+            low.contains("invalid") ||
+            low.contains("reasoning") ||
+            low.contains("include") ||
+            low.contains("verbosity") ||
+            low.contains("parallel_tool_calls") ||
+            low.contains("tool_choice") ||
+            low.contains("prompt_cache_key") ||
+            low.contains("max_output_tokens") ||
+            low.contains("temperature") ||
+            low.contains("top_p")
     }
 
     internal fun buildRequestBody(
@@ -161,6 +182,7 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean,
+        compatStripLevel: Int = 0,
     ): JsonObject {
         val host = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl).toHttpUrlOrNull()?.host ?: ""
         val capabilities = resolveResponseProviderCapabilities(host)
@@ -169,11 +191,24 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                 put("stream", stream)
                 put("store", false)
 
-                if (isModelAllowTemperature(params.model)) {
+                if (
+                    compatStripLevel == 0 &&
+                        PromptCachePolicy.supportsOpenAiPromptCacheKey(host) &&
+                        !params.promptCacheKey.isNullOrBlank()
+                ) {
+                    put("prompt_cache_key", params.promptCacheKey)
+                }
+
+                if (compatStripLevel == 0 && OpenAiCommon.isModelAllowTemperature(params.model)) {
                     if (params.temperature != null) put("temperature", params.temperature)
                     if (params.topP != null) put("top_p", params.topP)
                 }
-                if (params.maxTokens != null) put("max_output_tokens", params.maxTokens)
+                if (
+                    params.maxTokens != null &&
+                        (compatStripLevel == 0 || !params.model.abilities.contains(ModelAbility.REASONING))
+                ) {
+                    put("max_output_tokens", params.maxTokens)
+                }
 
                 // system instructions
                 if (messages.any { it.role == MessageRole.SYSTEM }) {
@@ -184,8 +219,8 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                 // messages
                 put("input", buildMessages(messages))
 
-                // reasoning
-                if (params.model.abilities.contains(ModelAbility.REASONING)) {
+                // reasoning & concise response verbosity
+                if (compatStripLevel == 0 && params.model.abilities.contains(ModelAbility.REASONING)) {
                     val level = params.reasoningLevel
                     put(
                         "reasoning",
@@ -201,44 +236,43 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                     if (capabilities.supportEncryptedContent) {
                         put("include", buildJsonArray { add("reasoning.encrypted_content") })
                     }
+                    if (capabilities.supportsTextVerbosity) {
+                        put("text", buildJsonObject { put("verbosity", "low") })
+                    }
                 }
 
-                // tools
-                if (params.tools.isNotEmpty()) {
-                    putJsonArray("tools") {
-                        params.tools.forEach { tool ->
-                            add(
-                                buildJsonObject {
-                                    put("type", "function")
-                                    put("name", tool.name)
-                                    put("description", tool.description)
-                                    put("parameters", json.encodeToJsonElement(tool.parameters()))
-                                }
-                            )
+                // Merge custom function tools and built-in model tools into one tools array so neither clobbers the
+                // other.
+                val combinedTools = buildJsonArray {
+                    params.tools.forEach { tool ->
+                        add(
+                            buildJsonObject {
+                                put("type", "function")
+                                put("name", tool.name)
+                                put("description", tool.description)
+                                put("parameters", json.encodeToJsonElement(tool.parameters()))
+                            }
+                        )
+                    }
+                    params.model.tools.forEach { builtInTool ->
+                        when (builtInTool) {
+                            BuiltInTools.Search -> add(buildJsonObject { put("type", "web_search") })
+                            BuiltInTools.UrlContext -> Unit
+                            BuiltInTools.ImageGeneration ->
+                                add(
+                                    buildJsonObject {
+                                        put("type", "image_generation")
+                                        put("model", "gpt-image-2")
+                                    }
+                                )
                         }
                     }
                 }
-                // built-in tools
-                if (params.model.tools.isNotEmpty()) {
-                    putJsonArray("tools") {
-                        params.model.tools.forEach { builtInTool ->
-                            when (builtInTool) {
-                                BuiltInTools.Search -> {
-                                    add(buildJsonObject { put("type", "web_search") })
-                                }
-
-                                BuiltInTools.UrlContext -> {} // not supported
-
-                                BuiltInTools.ImageGeneration -> {
-                                    add(
-                                        buildJsonObject {
-                                            put("type", "image_generation")
-                                            put("model", "gpt-image-2")
-                                        }
-                                    )
-                                }
-                            }
-                        }
+                if (combinedTools.isNotEmpty()) {
+                    put("tools", combinedTools)
+                    if (compatStripLevel == 0) {
+                        put("tool_choice", "auto")
+                        put("parallel_tool_calls", true)
                     }
                 }
             }
@@ -345,10 +379,33 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                             buildJsonObject {
                                 put("type", "function_call_output")
                                 put("call_id", tool.toolCallId)
-                                put(
-                                    "output",
-                                    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text },
-                                )
+                                val images = tool.output.filterIsInstance<UIMessagePart.Image>()
+                                val textOut =
+                                    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                                if (images.isEmpty()) {
+                                    put("output", textOut)
+                                } else {
+                                    putJsonArray("output") {
+                                        if (textOut.isNotBlank()) {
+                                            add(
+                                                buildJsonObject {
+                                                    put("type", "input_text")
+                                                    put("text", textOut)
+                                                }
+                                            )
+                                        }
+                                        images.forEach { img ->
+                                            img.encodeBase64().onSuccess { enc ->
+                                                add(
+                                                    buildJsonObject {
+                                                        put("type", "input_image")
+                                                        put("image_url", enc.base64)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         )
                     }
@@ -376,7 +433,7 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
             buildJsonObject {
                 put("role", JsonPrimitive(role.name.lowercase()))
 
-                if (parts.isOnlyTextPart()) {
+                if (OpenAiCommon.isOnlyTextPart(parts)) {
                     put("content", (parts.first() as UIMessagePart.Text).text)
                 } else {
                     putJsonArray("content") {
@@ -694,7 +751,8 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                                 finishReason = finishReason,
                             )
                         ),
-                    usage = parseTokenUsage(jsonObject["response"]?.jsonObject?.get("usage")?.jsonObject),
+                    usage =
+                        OpenAiCommon.parseResponsesUsage(jsonObject["response"]?.jsonObject?.get("usage")?.jsonObject),
                 )
             }
         }
@@ -777,43 +835,24 @@ class ResponseAPI(private val client: OkHttpClient, private val keyRoulette: Key
                         delta = null,
                     )
                 ),
-            usage = parseTokenUsage(jsonObject["usage"]?.jsonObject),
+            usage = OpenAiCommon.parseResponsesUsage(jsonObject["usage"]?.jsonObject),
         )
     }
-
-    private fun parseTokenUsage(jsonObject: JsonObject?): TokenUsage? {
-        if (jsonObject == null) return null
-        return TokenUsage(
-            promptTokens = jsonObject["input_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            completionTokens = jsonObject["output_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            totalTokens = jsonObject["total_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            cachedTokens =
-                jsonObject["input_tokens_details"]?.jsonObjectOrNull?.get("cached_tokens")?.jsonPrimitive?.intOrNull
-                    ?: 0,
-        )
-    }
-}
-
-private fun isModelAllowTemperature(model: Model): Boolean {
-    return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && !ModelRegistry.GPT_5.match(model.modelId)
-}
-
-private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
-    val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
-    val texts = filter { it is UIMessagePart.Text }.size
-    return gonnaSend == texts && texts == 1
 }
 
 internal data class ResponseProviderCapabilities(
     val supportsReasoningSummary: Boolean = true,
     val supportEncryptedContent: Boolean = true,
+    val supportsTextVerbosity: Boolean = false,
 )
 
 internal fun resolveResponseProviderCapabilities(host: String): ResponseProviderCapabilities {
-    return when (host) {
-        "ark.cn-beijing.volces.com" ->
+    val low = host.lowercase()
+    return when {
+        low == "ark.cn-beijing.volces.com" ->
             ResponseProviderCapabilities(supportsReasoningSummary = false, supportEncryptedContent = false)
-
+        low == "api.openai.com" || low.endsWith(".openai.azure.com") ->
+            ResponseProviderCapabilities(supportsTextVerbosity = true)
         else -> ResponseProviderCapabilities()
     }
 }

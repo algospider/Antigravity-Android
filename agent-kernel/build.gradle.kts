@@ -39,6 +39,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.gson)
+    implementation(libs.jsoup)
 
     testImplementation(libs.junit)
     testImplementation(libs.tests.google.truth)

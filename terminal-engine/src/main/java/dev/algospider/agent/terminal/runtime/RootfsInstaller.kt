@@ -1,6 +1,7 @@
 package dev.algospider.agent.terminal.runtime
 
 import android.content.Context
+import android.system.Os
 import dev.algospider.agent.terminal.pty.JNI
 import java.io.File
 import java.io.FileOutputStream
@@ -48,16 +49,23 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
         val bin = TerminalPaths.binDir(context)
         val procStubs = TerminalPaths.procStubsDir(context)
         TerminalPaths.selinuxEmptyDir(context)
+        TerminalPaths.prootTmpDir(context)
+        TerminalPaths.workerDir(context)
+        val shmDir = TerminalPaths.shmDir(context)
+        runCatching { Os.chmod(shmDir.absolutePath, 1023 /* 01777 */) }
 
-        // Write LocalDesktop-style /proc stubs so Android SELinux gaps never break Linux tools
+        val dynamicStat = ProcStubs.buildDynamicStat()
+
+        // Write /proc stubs with dynamic CPU core count so Node.js, Python, Rust, and apt work reliably
+        // even on Android kernels where /proc/stat or /proc/vmstat are SELinux-restricted.
         val stubWrites =
             mapOf(
-                File(local, "stat") to ProcStubs.STAT,
+                File(local, "stat") to dynamicStat,
                 File(local, "vmstat") to ProcStubs.VMSTAT,
                 File(local, "fips_enabled") to ProcStubs.FIPS_ENABLED,
                 File(procStubs, "cgroup") to ProcStubs.CGROUP,
                 File(procStubs, "loadavg") to ProcStubs.LOADAVG,
-                File(procStubs, "stat") to ProcStubs.STAT,
+                File(procStubs, "stat") to dynamicStat,
                 File(procStubs, "uptime") to ProcStubs.UPTIME,
                 File(procStubs, "version") to ProcStubs.VERSION,
                 File(procStubs, "vmstat") to ProcStubs.VMSTAT,
@@ -65,9 +73,12 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                 File(procStubs, "inotify_max_user_watches") to ProcStubs.INOTIFY_MAX_USER_WATCHES,
                 File(procStubs, "pci_devices") to ProcStubs.PCI_DEVICES,
                 File(procStubs, "fips_enabled") to ProcStubs.FIPS_ENABLED,
+                File(procStubs, "overflowuid") to ProcStubs.OVERFLOW_UID_GID,
+                File(procStubs, "overflowgid") to ProcStubs.OVERFLOW_UID_GID,
             )
         stubWrites.forEach { (file, text) ->
-            if (!file.exists() || file.length() != text.length.toLong()) {
+            val current = if (file.isFile) runCatching { file.readText() }.getOrNull() else null
+            if (current != text) {
                 file.writeText(text)
             }
         }
@@ -101,7 +112,8 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
         val prootRs = TerminalPaths.prootRsBinary(context)
         val loader = TerminalPaths.prootRsLoader(context)
         if (prootRs != null && loader != null) {
-            val probeDir = File(TerminalPaths.tmpDir(context), "proot-probe").apply { mkdirs() }
+            val persistentTmp = TerminalPaths.prootTmpDir(context)
+            val probeDir = File(persistentTmp, "proot-probe").apply { mkdirs() }
             val probeBin = File(probeDir, "ld-linux-aarch64.so.1")
             runCatching {
                 if (!probeBin.exists() || probeBin.length() < 10_000) {
@@ -128,17 +140,20 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
                             val pb =
                                 ProcessBuilder(args).apply {
                                     redirectErrorStream(true)
-                                    environment()["PROOT_LOADER"] = loader.absolutePath
-                                    environment()["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(context).absolutePath
+                                    val env = environment()
+                                    env.remove("LD_PRELOAD")
+                                    env.remove("LD_LIBRARY_PATH")
+                                    env["PROOT_LOADER"] = loader.absolutePath
+                                    env["PROOT_TMP_DIR"] = persistentTmp.absolutePath
                                     if (disableSeccomp) {
-                                        environment()["PROOT_NO_SECCOMP"] = "1"
+                                        env["PROOT_NO_SECCOMP"] = "1"
                                     } else {
-                                        environment().remove("PROOT_NO_SECCOMP")
+                                        env.remove("PROOT_NO_SECCOMP")
                                     }
                                     if (bindGpu && gpuChipId > 0L) {
-                                        environment()["PROOT_GPU_CHIP"] = gpuChipId.toString()
+                                        env["PROOT_GPU_CHIP"] = gpuChipId.toString()
                                     } else {
-                                        environment().remove("PROOT_GPU_CHIP")
+                                        env.remove("PROOT_GPU_CHIP")
                                     }
                                 }
                             val p = pb.start()
@@ -241,6 +256,9 @@ class RootfsInstaller(private val context: Context, private val httpClient: OkHt
         runCatching { File(TerminalPaths.localDir(context), ".setup_lock").deleteRecursively() }
         runCatching { TerminalPaths.sandboxDir(context).deleteRecursively() }
         runCatching { TerminalPaths.tmpDir(context).deleteRecursively() }
+        runCatching { TerminalPaths.prootTmpDir(context).deleteRecursively() }
+        runCatching { TerminalPaths.shmDir(context).deleteRecursively() }
+        runCatching { TerminalPaths.workerDir(context).deleteRecursively() }
         stageAssets()
     }
 

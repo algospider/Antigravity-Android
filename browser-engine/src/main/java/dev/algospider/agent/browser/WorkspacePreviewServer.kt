@@ -42,7 +42,7 @@ class WorkspacePreviewServer(private val workspaceRootProvider: () -> File) {
             val relative = decoded.trimStart('/').ifEmpty { "index.html" }
 
             var target = File(root, relative).canonicalFile
-            if (!target.path.startsWith(root.path)) {
+            if (target != root && !target.path.startsWith(root.path + File.separator)) {
                 return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Forbidden")
             }
             if (target.isDirectory) {
@@ -54,12 +54,14 @@ class WorkspacePreviewServer(private val workspaceRootProvider: () -> File) {
                 val notFoundHtml =
                     """<!doctype html><html><body style="margin:0;padding:24px;background:#0e1117;color:#e2e8f0;font-family:sans-serif"><h3 style="margin:0 0 8px">404 Not Found: $safeRel</h3><p style="margin:0;color:#94a3b8">No static file at <code>$safeRel</code>. For framework dev servers (Next.js/Vite), use <code>start_server</code> and open its localhost URL.</p></body></html>"""
                 return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/html; charset=utf-8", notFoundHtml)
+                    .apply { addHeader("Cache-Control", "no-store") }
             }
             return newChunkedResponse(
-                Response.Status.OK,
-                guessMime(target.extension.lowercase()),
-                FileInputStream(target),
-            )
+                    Response.Status.OK,
+                    guessMime(target.extension.lowercase()),
+                    FileInputStream(target),
+                )
+                .apply { addHeader("Cache-Control", "no-store") }
         }
 
         private fun guessMime(ext: String): String =
@@ -74,6 +76,9 @@ class WorkspacePreviewServer(private val workspaceRootProvider: () -> File) {
                 "png" -> "image/png"
                 "jpg",
                 "jpeg" -> "image/jpeg"
+                "webp" -> "image/webp"
+                "woff2" -> "font/woff2"
+                "wasm" -> "application/wasm"
                 "txt",
                 "md" -> "text/plain; charset=utf-8"
                 else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"

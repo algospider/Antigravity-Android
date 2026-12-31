@@ -24,6 +24,7 @@ class TerminalSessionService : Service() {
 
     @Volatile private var activeMissionCount: Int = 0
     @Volatile private var activeMissionSummary: String? = null
+    @Volatile private var lastNotifiedSnapshot: Triple<Int, Int, String?>? = null
 
     inner class LocalBinder(svc: TerminalSessionService) : Binder() {
         private val ref = WeakReference(svc)
@@ -89,8 +90,11 @@ class TerminalSessionService : Service() {
                 }
             }
         }
+        val snapshot = Triple(sessions.size, activeMissionCount, activeMissionSummary)
+        if (snapshot == lastNotifiedSnapshot) return
+        lastNotifiedSnapshot = snapshot
         val mgr = getSystemService(NotificationManager::class.java) ?: return
-        mgr.notify(NOTIF_ID, buildNotification(sessions.size, activeMissionCount, activeMissionSummary))
+        mgr.notify(NOTIF_ID, buildNotification(snapshot.first, snapshot.second, snapshot.third))
     }
 
     private fun ensureChannel() {
@@ -98,7 +102,7 @@ class TerminalSessionService : Service() {
         val channel =
             NotificationChannel(
                 CHANNEL_ID,
-                "Antigravity Terminal & Autonomous Agents",
+                "Botix Terminal & Autonomous Agents",
                 NotificationManager.IMPORTANCE_LOW,
             )
         mgr.createNotificationChannel(channel)
@@ -129,10 +133,10 @@ class TerminalSessionService : Service() {
                     }
                 }
                 .joinToString(" · ")
-                .ifEmpty { "Antigravity runtime ready" }
+                .ifEmpty { "Botix runtime ready" }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_terminal_notification)
-            .setContentTitle("Antigravity")
+            .setContentTitle("Botix")
             .setContentText(text)
             .setContentIntent(pi)
             .setOngoing(true)

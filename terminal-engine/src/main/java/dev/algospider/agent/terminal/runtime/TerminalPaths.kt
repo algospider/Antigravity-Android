@@ -76,6 +76,16 @@ object TerminalPaths {
 
     fun homeDir(context: Context): File = File(localDir(context), "home").apply { mkdirs() }
 
+    /** Persistent internal temp dir for `PROOT_TMP_DIR` & IPC sockets (never cleared by OS cache eviction). */
+    fun prootTmpDir(context: Context): File = File(localDir(context), "proot-tmp").apply { mkdirs() }
+
+    /** Persistent internal `/dev/shm` backing dir so shared memory survives cache eviction and /tmp sweeps. */
+    fun shmDir(context: Context): File = File(localDir(context), "shm").apply { mkdirs() }
+
+    /** Persistent directory for the resident warm PRoot worker request/IPC files. */
+    fun workerDir(context: Context): File = File(localDir(context), "worker").apply { mkdirs() }
+
+    /** Transient cache directory reserved only for large rootfs archive downloads. */
     fun tmpDir(context: Context): File = File(context.cacheDir, "terminal-tmp").apply { mkdirs() }
 
     fun setupMarker(context: Context): File = File(localDir(context), ".terminal_setup_ok_DO_NOT_REMOVE")
@@ -154,4 +164,25 @@ object TerminalPaths {
     fun rootfsFallbackUrl(): String = rootfsFallbackUrlForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
 
     fun rootfsFallbackSha256(): String = rootfsFallbackSha256ForAbi(Build.SUPPORTED_ABIS?.toList().orEmpty())
+
+    /**
+     * Ordered host directories backing Ubuntu PRoot `PATH` (`filesRoot` = `context.filesDir`) so preflight probes
+     * discover system packages and user-ecosystem installs (`/home/.cargo/bin`, `~/.local/bin`, etc.) identically.
+     */
+    fun resolveGuestPathDirs(filesRoot: File): List<File> =
+        listOf(
+                "local/sandbox/usr/local/sbin",
+                "local/sandbox/usr/local/bin",
+                "local/home/.local/bin",
+                "local/home/.npm-global/bin",
+                "local/home/.cargo/bin",
+                "local/home/go/bin",
+                "local/sandbox/usr/local/go/bin",
+                "local/sandbox/usr/sbin",
+                "local/sandbox/usr/bin",
+                "local/sandbox/sbin",
+                "local/sandbox/bin",
+                "local/bin",
+            )
+            .map { File(filesRoot, it) }
 }

@@ -14,6 +14,7 @@ class TokenLimitsAndClassifierTest {
         assertThat(TokenLimits.tokenLimit("gemma-4-31b-it")).isEqualTo(256_000)
         assertThat(TokenLimits.tokenLimit("deepseek-reasoner")).isEqualTo(128_000)
         assertThat(TokenLimits.tokenLimit("claude-sonnet-4")).isEqualTo(200_000)
+        assertThat(TokenLimits.tokenLimit("kilo-auto/free")).isEqualTo(200_000)
         assertThat(TokenLimits.outputTokenLimit("gemini-2.5-flash")).isEqualTo(65_536)
     }
 
@@ -64,5 +65,63 @@ class TokenLimitsAndClassifierTest {
             LlmErrorClassifier.classify(dev.algospider.agent.llm.streaming.HttpException("HTTP 404: page not found"))
         assertThat(notFound.httpStatus).isEqualTo(404)
         assertThat(notFound.needsFallback).isTrue()
+    }
+
+    @Test
+    fun `error classifier and retry policy handle tls fail-fast timeout cap media limit and retry-after`() {
+        val tlsErr =
+            LlmErrorClassifier.classify(
+                javax.net.ssl.SSLHandshakeException(
+                    "PKIX path building failed: unable to find valid certification path"
+                )
+            )
+        assertThat(tlsErr.kind).isEqualTo(LlmFailureKind.TLS_CERT_ERROR)
+        assertThat(tlsErr.retryable).isFalse()
+
+        val mediaErr = LlmErrorClassifier.classify(RuntimeException("HTTP 400 too many images in request"))
+        assertThat(mediaErr.kind).isEqualTo(LlmFailureKind.MEDIA_LIMIT)
+        assertThat(mediaErr.retryable).isTrue()
+
+        val payload413 = LlmErrorClassifier.classify(RuntimeException("HTTP 413 Request Entity Too Large"))
+        assertThat(payload413.kind).isEqualTo(LlmFailureKind.PAYLOAD_TOO_LARGE_413)
+        assertThat(payload413.httpStatus).isEqualTo(413)
+
+        val contentFilter =
+            LlmErrorClassifier.classify(RuntimeException("HTTP 400 output blocked by content filtering"))
+        assertThat(contentFilter.kind).isEqualTo(LlmFailureKind.CONTENT_FILTER)
+        assertThat(contentFilter.needsFallback).isTrue()
+
+        val retryAfterRate = LlmErrorClassifier.classify(RuntimeException("HTTP 429 Too Many Requests retry-after: 6"))
+        assertThat(retryAfterRate.retryAfterMs).isEqualTo(6_000L)
+
+        val policy = ModelRetryPolicy(maxGeneralAttempts = 5, maxTimeouts = 3, maxDelayCapMs = 15_000L)
+        assertThat(policy.decide(tlsErr, jitterRatio = 0.0).shouldRetry).isFalse()
+        assertThat(policy.decide(retryAfterRate, jitterRatio = 0.0).delayMs).isEqualTo(6_000L)
+
+        val timeoutErr = LlmErrorClassifier.classify(java.net.SocketTimeoutException("Read timed out"))
+        assertThat(timeoutErr.isTimeout).isTrue()
+        assertThat(policy.decide(timeoutErr, jitterRatio = 0.0).shouldRetry).isTrue()
+        assertThat(policy.decide(timeoutErr, jitterRatio = 0.0).shouldRetry).isTrue()
+        assertThat(policy.decide(timeoutErr, jitterRatio = 0.0).shouldRetry).isTrue()
+        assertThat(policy.decide(timeoutErr, jitterRatio = 0.0).shouldRetry).isFalse()
+
+        val unreachableErr = LlmErrorClassifier.classify(java.net.UnknownHostException("Unable to resolve host"))
+        assertThat(unreachableErr.isUnreachable).isTrue()
+        assertThat(policy.decide(unreachableErr, jitterRatio = 0.0).shouldRetry).isTrue()
+
+        val abortErr = LlmErrorClassifier.classify(RuntimeException("The operation was aborted"))
+        assertThat(abortErr.kind).isEqualTo(LlmFailureKind.NETWORK_TRANSIENT)
+        assertThat(abortErr.retryable).isTrue()
+        assertThat(policy.decide(abortErr, jitterRatio = 0.0).shouldRetry).isTrue()
+
+        val openRouter422Quota =
+            LlmErrorClassifier.classify(
+                RuntimeException(
+                    "HTTP 422: The model provider refused this request. Provider message: Key limit exceeded (daily limit)."
+                )
+            )
+        assertThat(openRouter422Quota.kind).isEqualTo(LlmFailureKind.QUOTA_EXHAUSTED)
+        assertThat(openRouter422Quota.needsFallback).isTrue()
+        assertThat(openRouter422Quota.retryable).isFalse()
     }
 }

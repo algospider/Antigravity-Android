@@ -15,9 +15,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Utility LLM client ported from gemini-cli `BaseLlmClient`: handles exponential-backoff retries, single-shot utility
- * text generation, and strict JSON extraction for auxiliary agent passes (next-speaker check, loop detection, history
- * compression snapshots, summarization).
+ * Utility LLM client: handles exponential-backoff retries, single-shot utility text generation, and strict JSON
+ * extraction for auxiliary agent passes (next-speaker check, loop detection, history compression snapshots,
+ * summarization).
  */
 class BaseLlmClient(
     private val providerResolver: (ProviderSetting) -> Provider<ProviderSetting>,
@@ -46,21 +46,24 @@ class BaseLlmClient(
                 maxTokens = maxTokens,
                 tools = emptyList(),
                 reasoningLevel = reasoningLevel,
+                // Avoid cache-write overhead on one-shot utility/summary requests.
+                allowPromptCacheWrite = false,
             )
 
         var lastError: Throwable? = null
+        val retryPolicy = ModelRetryPolicy(maxGeneralAttempts = maxAttempts.coerceAtLeast(1), maxDelayCapMs = 15_000L)
         for (attempt in 1..maxAttempts) {
             try {
                 return provider.generateText(providerSetting, messages, params)
             } catch (t: Throwable) {
                 lastError = t
                 val classified = LlmErrorClassifier.classify(t)
-                if (!classified.retryable || attempt >= maxAttempts) {
+                val decision = retryPolicy.decide(classified)
+                if (!decision.shouldRetry || attempt >= maxAttempts) {
                     throw t
                 }
-                val jitter = Random.nextLong(0L, 350L)
-                val waitMs = min(15_000L, baseDelayMs * (1L shl (attempt - 1))) + jitter
-                delay(waitMs)
+                val fallbackDelay = min(15_000L, baseDelayMs * (1L shl (attempt - 1))) + Random.nextLong(0L, 350L)
+                delay(maxOf(decision.delayMs, fallbackDelay).coerceAtMost(15_000L))
             }
         }
         throw lastError ?: IllegalStateException("LLM utility call failed without error details")

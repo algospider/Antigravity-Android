@@ -1,0 +1,2 @@
+-keep class dev.algospider.agent.workspace.NativeWorkspaceBridge { *; }
+-keep class dev.algospider.agent.workspace.NativeWorkspaceBridge$* { *; }

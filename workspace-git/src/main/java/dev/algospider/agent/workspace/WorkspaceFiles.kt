@@ -1,6 +1,9 @@
 package dev.algospider.agent.workspace
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 data class SearchHit(val file: String, val absolutePath: String, val line: Int, val preview: String)
 
@@ -60,12 +63,27 @@ object WorkspaceFiles {
 
     fun readFileSlice(workspaceRoot: File, rawPath: String, startLine: Int? = null, endLine: Int? = null): String? {
         val file = PathSafety.resolveSafePath(workspaceRoot, rawPath) ?: return null
-        if (!file.isFile) return null
-        val allLines = runCatching { file.readLines() }.getOrNull() ?: return null
-        if (startLine == null && endLine == null) return allLines.joinToString("\n")
-        val fromIdx = ((startLine ?: 1) - 1).coerceIn(0, allLines.size)
-        val toIdx = (endLine ?: allLines.size).coerceIn(fromIdx, allLines.size)
-        return allLines.subList(fromIdx, toIdx).mapIndexed { i, line -> "${fromIdx + i + 1}: $line" }.joinToString("\n")
+        if (!file.isFile || !isProbablyTextFile(file)) return null
+        if (startLine == null && endLine == null) {
+            return runCatching { file.readText() }.getOrNull()
+        }
+        val desiredStart = (startLine ?: 1).coerceAtLeast(1)
+        val desiredEnd = (endLine ?: Int.MAX_VALUE).coerceAtLeast(desiredStart)
+        return runCatching {
+                val out = mutableListOf<String>()
+                file.bufferedReader().use { reader ->
+                    var lineNo = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        lineNo++
+                        if (lineNo < desiredStart) continue
+                        if (lineNo > desiredEnd) break
+                        out.add("$lineNo: $line")
+                    }
+                }
+                out.joinToString("\n")
+            }
+            .getOrNull()
     }
 
     fun prepareWrite(workspaceRoot: File, rawPath: String, newContent: String): FileEditResult? {
@@ -147,8 +165,22 @@ object WorkspaceFiles {
 
     fun applyEdit(edit: FileEditResult) {
         val file = File(edit.path)
-        file.parentFile?.mkdirs()
-        file.writeText(edit.newContent)
+        val parent = file.parentFile?.apply { mkdirs() }
+        val tmp = File(parent ?: file.absoluteFile.parentFile, ".${file.name}.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeText(edit.newContent)
+            runCatching {
+                    Files.move(
+                        tmp.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                }
+                .getOrElse { Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
     }
 
     fun deletePath(workspaceRoot: File, rawPath: String): String {
@@ -159,8 +191,22 @@ object WorkspaceFiles {
         if (target.canonicalFile == workspaceRoot.canonicalFile) {
             return "error: cannot delete workspace root"
         }
-        val ok = if (target.isDirectory) target.deleteRecursively() else target.delete()
+        val path = target.toPath()
+        // Never follow symlinks when deleting recursively — unlink the symlink directly.
+        val ok = if (!Files.isSymbolicLink(path) && target.isDirectory) deleteDirSafely(target) else target.delete()
         return if (ok) "deleted ${PathSafety.relativePath(workspaceRoot, target)}" else "error: delete failed"
+    }
+
+    private fun deleteDirSafely(dir: File): Boolean {
+        val children = dir.listFiles() ?: return dir.delete()
+        var allOk = true
+        for (child in children) {
+            val childPath = child.toPath()
+            val deleted =
+                if (!Files.isSymbolicLink(childPath) && child.isDirectory) deleteDirSafely(child) else child.delete()
+            if (!deleted) allOk = false
+        }
+        return dir.delete() && allOk
     }
 
     fun grepSearch(
@@ -174,6 +220,26 @@ object WorkspaceFiles {
         val root =
             if (subPath.isNullOrBlank()) workspaceRoot
             else PathSafety.resolveSafePath(workspaceRoot, subPath) ?: return emptyList()
+        val native =
+            NativeWorkspaceBridge.grepSearch(
+                rootPath = workspaceRoot.absolutePath,
+                subPath = root.absolutePath,
+                query = query,
+                includeGlob = "",
+                caseSensitive = false,
+                fixedStrings = !isRegex,
+                maxMatches = limit,
+            )
+        if (native != null && native.ok) {
+            return native.hits.map { hit ->
+                SearchHit(
+                    file = hit.file,
+                    absolutePath = hit.absolutePath,
+                    line = hit.line.toInt(),
+                    preview = hit.preview,
+                )
+            }
+        }
         val regex = if (isRegex) runCatching { Regex(query) }.getOrNull() ?: return emptyList() else null
         val hits = mutableListOf<SearchHit>()
         val files = collectSearchableFiles(root, maxFiles = 2500)
@@ -209,6 +275,16 @@ object WorkspaceFiles {
         val root =
             if (subPath.isNullOrBlank()) workspaceRoot
             else PathSafety.resolveSafePath(workspaceRoot, subPath) ?: return emptyList()
+        val native =
+            NativeWorkspaceBridge.fuzzySearchFiles(
+                rootPath = root.absolutePath,
+                query = query,
+                respectIgnore = true,
+                maxResults = limit,
+            )
+        if (native != null && native.ok) {
+            return native.matches.mapNotNull { hit -> PathSafety.resolveSafePath(root, hit.relativePath) }
+        }
         return collectSearchableFiles(root, maxFiles = 4000)
             .filter { query.isBlank() || PathSafety.relativePath(workspaceRoot, it).contains(query, ignoreCase = true) }
             .take(limit)
@@ -279,43 +355,10 @@ object WorkspaceFiles {
         )
     }
 
-    fun discoverSkills(workspaceRoot: File): List<SkillDescriptor> {
-        val roots = listOf(File(workspaceRoot, ".agent/skills"), File(workspaceRoot, ".botix/skills"))
-        val out = mutableListOf<SkillDescriptor>()
-        roots
-            .filter { it.isDirectory }
-            .forEach { dir ->
-                dir.listFiles()
-                    ?.filter { it.isDirectory }
-                    ?.forEach { skillDir ->
-                        val md = File(skillDir, "SKILL.md")
-                        if (md.isFile) {
-                            val content = runCatching { md.readText() }.getOrDefault("")
-                            val name =
-                                Regex("""^name:\s*(.+)$""", RegexOption.MULTILINE)
-                                    .find(content)
-                                    ?.groupValues
-                                    ?.getOrNull(1)
-                                    ?.trim() ?: skillDir.name
-                            val desc =
-                                Regex("""^description:\s*(.+)$""", RegexOption.MULTILINE)
-                                    .find(content)
-                                    ?.groupValues
-                                    ?.getOrNull(1)
-                                    ?.trim() ?: ""
-                            out.add(
-                                SkillDescriptor(
-                                    name = name,
-                                    description = desc,
-                                    path = md.absolutePath,
-                                    body = content.take(4000),
-                                )
-                            )
-                        }
-                    }
-            }
-        return out.distinctBy { it.name }
-    }
+    fun discoverSkills(workspaceRoot: File): List<SkillDescriptor> =
+        WorkspaceDiscovery.discoverSkills(workspaceRoot).map { s ->
+            SkillDescriptor(name = s.name, description = s.description, path = s.location, body = s.body)
+        }
 
     fun buildTreeSummary(root: File, maxDepth: Int = 3, maxItems: Int = 120): String {
         if (!root.exists()) return ""
@@ -338,6 +381,10 @@ object WorkspaceFiles {
     }
 
     fun computeUnifiedDiff(label: String, oldText: String, newText: String): Triple<String, Int, Int> {
+        val native = NativeWorkspaceBridge.computeUnifiedDiff(label, oldText, newText, contextRadius = 3)
+        if (native != null) {
+            return Triple(native.unifiedDiff, native.addedLines, native.removedLines)
+        }
         val oldLines = if (oldText.isEmpty()) emptyList() else oldText.lines()
         val newLines = if (newText.isEmpty()) emptyList() else newText.lines()
         val m = oldLines.size

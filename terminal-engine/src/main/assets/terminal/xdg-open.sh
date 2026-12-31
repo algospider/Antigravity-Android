@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Android/Termux-compatible URL opener used by Gemini CLI OAuth.
-# Gemini CLI tries to spawn xdg-open on Linux. In Antigravity's proot Ubuntu there is
-# usually no desktop xdg-open, so bridge URL opening to Android instead.
+# Android/Termux-compatible URL opener for OAuth flows.
+# Inside Botix's proot Ubuntu there is usually no desktop xdg-open,
+# so bridge URL opening to Android instead.
 set -u
 
 url="${1:-}"

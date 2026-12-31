@@ -3,6 +3,7 @@
 package dev.algospider.agent.kernel.core
 
 import dev.algospider.agent.kernel.context.HistoryHardening
+import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.context.HistoryTurn
 import dev.algospider.agent.kernel.context.TurnRole
 import dev.algospider.agent.kernel.policy.ApprovalMode
@@ -12,6 +13,7 @@ import dev.algospider.agent.llm.core.InvalidStreamException
 import dev.algospider.agent.llm.core.LlmErrorClassifier
 import dev.algospider.agent.llm.core.LlmFailureKind
 import dev.algospider.agent.llm.core.MessageRole
+import dev.algospider.agent.llm.core.ModelRetryPolicy
 import dev.algospider.agent.llm.core.ReasoningLevel
 import dev.algospider.agent.llm.core.TokenEstimator
 import dev.algospider.agent.llm.core.TokenLimits
@@ -21,7 +23,6 @@ import dev.algospider.agent.llm.models.UIMessagePart
 import dev.algospider.agent.llm.providers.Provider
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.llm.providers.TextGenerationParams
-import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -35,9 +36,9 @@ private const val NO_RESPONSE_TEXT_NUDGE_MESSAGE =
     "Your previous turn produced an empty response. Proceed now with either a tool call or a concrete user response."
 
 /**
- * Port of gemini-cli `GeminiChat`: manages structured conversation history (`HistoryTurn`), enforces `HistoryHardening`
- * API invariants, executes streaming requests with exponential retry, context-aware invalid-stream nudges, DeepSeek
- * reasoning fallback, and durable JSONL recording.
+ * Manages structured conversation history (`HistoryTurn`), enforces `HistoryHardening` API invariants, executes
+ * streaming requests with exponential retry, context-aware invalid-stream nudges, DeepSeek reasoning fallback, and
+ * durable JSONL recording.
  */
 class GeminiChat(
     private val providerResolver: (ProviderSetting) -> Provider<ProviderSetting>,
@@ -52,6 +53,10 @@ class GeminiChat(
     @Volatile var tools: List<Tool> = emptyList()
 
     @Volatile var reasoningLevel: ReasoningLevel = ReasoningLevel.MEDIUM
+
+    @Volatile var promptCacheKey: String? = null
+
+    @Volatile private var lastRequestTargetKey: String? = null
 
     @Synchronized
     fun getHistory(curated: Boolean = true): List<HistoryTurn> =
@@ -105,13 +110,21 @@ class GeminiChat(
         var lastError: Throwable? = null
         var succeeded = false
         var overflowRecovered = false
+        var mediaTrimAttempts = 0
+        var invalidStreamAttempts = 0
+        var retryPolicy = ModelRetryPolicy(maxGeneralAttempts = maxOf(0, maxAttempts - 1))
+        val hardIterationCap = maxOf(maxAttempts * 3, 12)
 
-        for (attempt in 1..maxAttempts) {
+        for (loopIndex in 1..hardIterationCap) {
             val target = modelRouter.selectActiveTarget(approvalMode)
             val provider = providerResolver(target.providerSetting)
             emit(GeminiEvent.ModelInfo(target.model.modelId))
 
             val requestHistory = getHistory(curated = true)
+            val currentTargetKey = "${target.providerSetting.id}:${target.model.modelId}"
+            val sameModelTarget = lastRequestTargetKey == null || lastRequestTargetKey == currentTargetKey
+            lastRequestTargetKey = currentTargetKey
+
             val requestMessages = buildList {
                 if (systemInstruction.isNotBlank()) {
                     add(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(systemInstruction))))
@@ -119,7 +132,7 @@ class GeminiChat(
                 addAll(
                     HistoryHardening.toProviderMessages(
                         requestHistory,
-                        includeReasoningContent = !target.reasoningFallbackNoThinking,
+                        includeReasoningContent = !target.reasoningFallbackNoThinking && sameModelTarget,
                     )
                 )
                 if (nudgeMessage.isNotBlank()) {
@@ -127,11 +140,20 @@ class GeminiChat(
                 }
             }
 
+            val toolTokens = tools.sumOf { TokenEstimator.estimateTextTokens(it.name + it.description) + 64 }
+            val requestTokens = TokenEstimator.estimateMessagesTokens(requestMessages, systemInstruction, toolTokens)
+            val targetLimit = TokenLimits.tokenLimit(target.model.modelId)
+            val estimatedInput = (requestTokens * 1.15).toInt()
+            val headroom = (targetLimit * 0.01).toInt().coerceAtLeast(256)
+            val remainingWindow = (targetLimit - estimatedInput - headroom).coerceAtLeast(2_048)
+            val desiredOutputCap = TokenLimits.outputTokenLimit(target.model.modelId)
             val params =
                 TextGenerationParams(
                     model = target.model,
+                    maxTokens = minOf(desiredOutputCap, remainingWindow),
                     tools = tools,
                     reasoningLevel = if (target.reasoningFallbackNoThinking) ReasoningLevel.OFF else reasoningLevel,
+                    promptCacheKey = promptCacheKey,
                 )
 
             val turn = Turn(promptId)
@@ -145,7 +167,8 @@ class GeminiChat(
 
                 when (val outcome = turn.finalizeStream()) {
                     is GeminiEvent.InvalidStream -> {
-                        if (attempt < maxAttempts) {
+                        invalidStreamAttempts++
+                        if (invalidStreamAttempts < maxAttempts) {
                             nudgeMessage =
                                 if (
                                     outcome.errorType == InvalidStreamException.StreamErrorType.THINKING_ONLY_RESPONSE
@@ -154,8 +177,8 @@ class GeminiChat(
                                 } else {
                                     NO_RESPONSE_TEXT_NUDGE_MESSAGE
                                 }
-                            val retryDelay = 250L * attempt
-                            emit(GeminiEvent.Retry(attempt, maxAttempts, retryDelay, outcome.message))
+                            val retryDelay = 250L * invalidStreamAttempts
+                            emit(GeminiEvent.Retry(invalidStreamAttempts, maxAttempts, retryDelay, outcome.message))
                             delay(retryDelay)
                             continue
                         }
@@ -192,25 +215,69 @@ class GeminiChat(
                 if (classified.kind == LlmFailureKind.CANCELLED) throw t
 
                 if (
-                    classified.kind == LlmFailureKind.CONTEXT_OVERFLOW &&
+                    maxAttempts > 1 &&
+                        (classified.kind == LlmFailureKind.MEDIA_LIMIT ||
+                            classified.kind == LlmFailureKind.PAYLOAD_TOO_LARGE_413) &&
+                        mediaTrimAttempts < 2 &&
+                        stripOlderMediaFromHistory()
+                ) {
+                    mediaTrimAttempts++
+                    emit(
+                        GeminiEvent.Retry(
+                            mediaTrimAttempts,
+                            maxAttempts,
+                            250L,
+                            "Trimming older media attachments after ${classified.kind.name.lowercase()}",
+                        )
+                    )
+                    delay(250L)
+                    continue
+                }
+
+                if (
+                    maxAttempts > 1 &&
+                        (classified.kind == LlmFailureKind.CONTEXT_OVERFLOW ||
+                            classified.kind == LlmFailureKind.PAYLOAD_TOO_LARGE_413) &&
                         !overflowRecovered &&
                         onContextOverflow != null
                 ) {
                     if (runCatching { onContextOverflow.invoke() }.getOrDefault(false)) {
                         overflowRecovered = true
-                        emit(GeminiEvent.Retry(attempt, maxAttempts, 250L, "Compacting history after context limit"))
+                        emit(GeminiEvent.Retry(1, maxAttempts, 250L, "Compacting history after context limit"))
                         delay(250L)
                         continue
                     }
                 }
 
                 val recovered = modelRouter.tryRecoverFromFailure(classified)
-                if ((!classified.retryable && !recovered) || attempt >= maxAttempts) {
+                val decision = retryPolicy.decide(classified, recoveredViaFallback = recovered)
+                if (!decision.shouldRetry) {
+                    val canExhaustionFallback =
+                        classified.retryable ||
+                            classified.kind == LlmFailureKind.RATE_LIMIT_429 ||
+                            classified.kind == LlmFailureKind.SERVER_5XX ||
+                            classified.kind == LlmFailureKind.NETWORK_TRANSIENT
+                    val exhaustedFallback =
+                        !recovered &&
+                            canExhaustionFallback &&
+                            modelRouter.tryRecoverFromFailure(classified.copy(needsFallback = true))
+                    if (exhaustedFallback) {
+                        retryPolicy = ModelRetryPolicy(maxGeneralAttempts = maxOf(1, maxAttempts - 1))
+                        emit(
+                            GeminiEvent.Retry(
+                                1,
+                                maxAttempts,
+                                250L,
+                                "Switching to fallback model after ${classified.kind.name.lowercase()}",
+                            )
+                        )
+                        delay(250L)
+                        continue
+                    }
                     throw t
                 }
-                val delayMs = parseRetryDelayMs(classified.rawMessage, attempt)
-                emit(GeminiEvent.Retry(attempt, maxAttempts, delayMs, classified.userMessage))
-                delay(delayMs)
+                emit(GeminiEvent.Retry(decision.attemptNumber, maxAttempts, decision.delayMs, classified.userMessage))
+                delay(decision.delayMs)
             }
         }
 
@@ -219,21 +286,28 @@ class GeminiChat(
         }
     }
 
-    private fun parseRetryDelayMs(rawMessage: String, attempt: Int): Long {
-        val match =
-            Regex(
-                    """retry[-_\s]*(?:after|in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?""",
-                    RegexOption.IGNORE_CASE,
-                )
-                .find(rawMessage)
-        if (match != null) {
-            val amount = match.groupValues[1].toDoubleOrNull()
-            val unit = match.groupValues[2].lowercase()
-            if (amount != null && amount > 0.0) {
-                val ms = if (unit == "ms") amount.toLong() else (amount * 1000.0).toLong()
-                return ms.coerceIn(500L, 12_000L)
-            }
+    @Synchronized
+    private fun stripOlderMediaFromHistory(): Boolean {
+        val indicesWithMedia =
+            history.indices.filter { idx -> history[idx].parts.any { it is HistoryPart.InlineMedia } }
+        if (indicesWithMedia.isEmpty()) return false
+        val dropCount = maxOf(1, indicesWithMedia.size / 2)
+        var changed = false
+        for (i in 0 until dropCount) {
+            val idx = indicesWithMedia[i]
+            val turn = history[idx]
+            val replaced =
+                turn.parts.map { part ->
+                    if (part is HistoryPart.InlineMedia) {
+                        changed = true
+                        val label = part.displayName?.takeIf { it.isNotBlank() } ?: part.mimeType
+                        HistoryPart.Text("[Omitted earlier media attachment ($label) to fit provider payload limit]")
+                    } else {
+                        part
+                    }
+                }
+            history[idx] = turn.copy(parts = replaced)
         }
-        return min(8_000L, 600L * (1L shl (attempt - 1)))
+        return changed
     }
 }

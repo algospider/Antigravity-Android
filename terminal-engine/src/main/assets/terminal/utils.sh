@@ -24,7 +24,7 @@ log() {
   printf '%s\n' "$*" >&2
 }
 
-export UV_THREADPOOL_SIZE=1
+export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-1}"
 
 ask() {
   local prompt="$1"
@@ -56,7 +56,8 @@ ensure_node() {
 
 install_nodejs() {
   info "Installing Node.js LTS..."
-  export UV_THREADPOOL_SIZE=1
+  : "${UV_THREADPOOL_SIZE:=1}"
+  export UV_THREADPOOL_SIZE
   apt-get update -y || true
   apt-get install -y curl ca-certificates || true
   if curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && apt-get install -y nodejs; then
@@ -386,10 +387,10 @@ CLAUDE_MCP
 }
 
 configure_gemini_auth_browser() {
-  # Gemini CLI OAuth tries xdg-open on Linux. Antigravity runs the CLI inside a
+  # Headless OAuth flows try xdg-open on Linux. Botix runs inside a
   # proot/Ubuntu environment on Android, where desktop xdg-open is usually
   # missing. Prefer our Android bridge xdg-open shim when available; otherwise
-  # force Gemini into manual browser mode so it prints the auth URL cleanly
+  # force manual browser mode so it prints the auth URL cleanly
   # instead of failing with "spawn xdg-open ENOENT".
   if [ -n "${LOCAL:-}" ] && [ -x "$LOCAL/bin/xdg-open" ]; then
     export BROWSER="$LOCAL/bin/xdg-open"

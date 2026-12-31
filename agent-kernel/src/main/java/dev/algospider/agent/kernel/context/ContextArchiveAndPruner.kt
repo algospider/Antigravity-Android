@@ -6,9 +6,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Port of Andee's `ContextArchive` + `ContextPruner` + `HistoryTrim`: Archives verbatim turns onto disk before
- * compression or eviction so the agent can inspect exact earlier commands, diffs, or decisions via `read_earlier`,
- * without losing unclosed active turns.
+ * Archives verbatim turns onto disk before compression or eviction so the agent can inspect exact earlier commands,
+ * diffs, or decisions via `read_earlier`, without losing unclosed active turns.
  */
 class ContextArchive(private val archiveFile: File) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -110,8 +109,8 @@ class ContextArchive(private val archiveFile: File) {
 }
 
 /**
- * Port of Andee `HistoryTrim`: hard backstop trimming oldest whole user-bounded turns while NEVER amputating the newest
- * active turn (even if it grew across dozens of tool calls).
+ * Hard backstop trimming oldest whole user-bounded turns while NEVER amputating the newest active turn (even if it grew
+ * across dozens of tool calls).
  */
 object HistoryTrim {
     fun dropIndexes(turns: List<HistoryTurn>, maxTurns: Int, keepFromIndex: Int = Int.MAX_VALUE): List<HistoryTurn> {

@@ -31,13 +31,17 @@ interface AgentHook {
     suspend fun afterAgent(finalText: String) {}
 }
 
-/** Port of gemini-cli `HookSystem`: extensible pre/post agent & tool lifecycle hooks. */
+/** Extensible pre/post agent & tool lifecycle hooks. */
 class HookSystem {
     private val hooks = CopyOnWriteArrayList<AgentHook>()
 
     fun register(hook: AgentHook) {
         hooks.removeAll { it.name == hook.name }
         hooks.add(hook)
+    }
+
+    fun unregister(name: String) {
+        hooks.removeAll { it.name == name }
     }
 
     suspend fun fireBeforeAgent(prompt: String): HookDecision {
@@ -77,15 +81,16 @@ data class RoutedTarget(
 )
 
 /**
- * Port of gemini-cli `ModelRouterService` + `FallbackHandler` + Andee non-thinking fallback: selects primary vs
- * fallback model on quota/5xx errors, switches cleanly on Plan Mode or subagent overrides, and toggles single-step
- * non-thinking mode if a restored DeepSeek history lacks `reasoning_content`.
+ * Selects primary vs fallback model on quota/5xx errors, switches cleanly on Plan Mode or subagent overrides, and
+ * toggles single-step non-thinking mode if a restored DeepSeek history lacks `reasoning_content`.
  */
 class ModelRouterService(
     private val primaryProvider: ProviderSetting,
     private val primaryModel: Model,
     private val fallbackProvider: ProviderSetting? = null,
     private val fallbackModel: Model? = null,
+    private val fastProvider: ProviderSetting? = null,
+    private val fastModel: Model? = null,
 ) {
     @Volatile private var usingFallback = false
 
@@ -108,8 +113,23 @@ class ModelRouterService(
         )
     }
 
+    fun selectSummarizerTarget(approvalMode: ApprovalMode): RoutedTarget {
+        if (fastProvider != null && fastModel != null) {
+            return RoutedTarget(
+                providerSetting = fastProvider,
+                model = fastModel,
+                source = "fast_summarizer:${fastModel.modelId}",
+                reasoningFallbackNoThinking = false,
+            )
+        }
+        return selectActiveTarget(approvalMode)
+    }
+
     fun tryRecoverFromFailure(classification: LlmErrorClassification): Boolean {
-        if (classification.kind == LlmFailureKind.DEEPSEEK_REASONING_MISSING && !disableThinkingHistoryReplay) {
+        if (
+            (classification.kind == LlmFailureKind.DEEPSEEK_REASONING_MISSING ||
+                classification.kind == LlmFailureKind.THINKING_SIGNATURE_400) && !disableThinkingHistoryReplay
+        ) {
             disableThinkingHistoryReplay = true
             return true
         }

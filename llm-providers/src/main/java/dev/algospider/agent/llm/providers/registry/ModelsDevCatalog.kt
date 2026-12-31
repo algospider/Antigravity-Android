@@ -2,6 +2,8 @@
 
 package dev.algospider.agent.llm.providers.registry
 
+import dev.algospider.agent.llm.core.cache.CacheEntry
+import dev.algospider.agent.llm.core.cache.SingleFileCacheStore
 import dev.algospider.agent.llm.providers.Modality
 import dev.algospider.agent.llm.providers.Model
 import dev.algospider.agent.llm.providers.ModelAbility
@@ -9,9 +11,12 @@ import dev.algospider.agent.llm.providers.ModelType
 import dev.algospider.agent.llm.streaming.await
 import dev.algospider.agent.llm.streaming.json
 import dev.algospider.agent.llm.streaming.jsonObjectOrNull
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -21,13 +26,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
- * Open-source OpenCode `models.dev` catalog client (`https://models.dev/api.json`): provides dynamic provider metadata
- * (NVIDIA NIM, DeepSeek, OpenRouter, Groq, Together, Fireworks, xAI, Mistral, Cerebras, GitHub Models, Google,
- * Anthropic, OpenAI, Ollama, etc.) plus dynamic model capabilities and context limits.
+ * `models.dev` catalog client (`https://models.dev/api.json`): provides dynamic provider metadata (NVIDIA NIM, DeepSeek,
+ * OpenRouter, Groq, Together, Fireworks, xAI, Mistral, Cerebras, GitHub Models, Google, Anthropic, OpenAI, Ollama,
+ * etc.) plus dynamic model capabilities and context limits.
  */
 object ModelsDevCatalog {
     const val CATALOG_URL = "https://models.dev/api.json"
 
+    @Serializable
     data class CatalogModel(
         val id: String,
         val name: String,
@@ -39,6 +45,7 @@ object ModelsDevCatalog {
         val textOutput: Boolean = true,
     )
 
+    @Serializable
     data class CatalogProvider(
         val id: String,
         val name: String,
@@ -49,11 +56,29 @@ object ModelsDevCatalog {
 
     private val cachedProviders = ConcurrentHashMap<String, CatalogProvider>()
     private val cachedModelsById = ConcurrentHashMap<String, CatalogModel>()
+    @Volatile private var diskStore: SingleFileCacheStore<String, CatalogProvider>? = null
+
+    fun initDiskCache(cacheDir: File) {
+        val store =
+            SingleFileCacheStore(
+                file = File(cacheDir, "models_dev_catalog_cache.json"),
+                keySerializer = String.serializer(),
+                valueSerializer = CatalogProvider.serializer(),
+                json = json,
+            )
+        diskStore = store
+        val now = System.currentTimeMillis()
+        val liveEntries =
+            store.loadAllEntries().values.filter { it.expiresAt == null || it.expiresAt > now }.map { it.value }
+        if (liveEntries.isNotEmpty()) {
+            cache(liveEntries, persistToDisk = false)
+        }
+    }
 
     suspend fun fetchCatalog(client: OkHttpClient, url: String = CATALOG_URL): Result<List<CatalogProvider>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val req = Request.Builder().url(url).header("User-Agent", "AntigravityStudioAndroid/2.1").get().build()
+                val req = Request.Builder().url(url).header("User-Agent", "BotixStudio/2.2").get().build()
                 val resp = client.newCall(req).await()
                 val body = resp.body.string()
                 if (!resp.isSuccessful) {
@@ -139,12 +164,18 @@ object ModelsDevCatalog {
         return result.sortedBy { it.name.lowercase() }
     }
 
-    fun cache(providers: List<CatalogProvider>) {
+    fun cache(providers: List<CatalogProvider>, persistToDisk: Boolean = true) {
+        cachedProviders.clear()
+        cachedModelsById.clear()
+        val expiresAt = System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000L
         providers.forEach { p ->
             cachedProviders[p.id.lowercase()] = p
             p.models.forEach { m ->
                 cachedModelsById[m.id.lowercase()] = m
                 cachedModelsById["${p.id.lowercase()}/${m.id.lowercase()}"] = m
+            }
+            if (persistToDisk) {
+                diskStore?.saveEntry(p.id.lowercase(), CacheEntry(p, expiresAt = expiresAt))
             }
         }
     }

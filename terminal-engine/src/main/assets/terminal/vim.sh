@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ -z "${GEMINI_CLI_IDE_SERVER_PORT:-}" ] || [ -z "${GEMINI_CLI_IDE_AUTH_TOKEN:-}" ]; then
-  echo "Antigravity external editor bridge is not available." >&2
+  echo "Botix external editor bridge is not available." >&2
   exit 1
 fi
 
@@ -29,7 +29,7 @@ if (args.includes('-d') && existingFiles.length >= 2) {
 }
 
 if (!newPath) {
-  console.error('Antigravity external editor: no editable file path found.');
+  console.error('Botix external editor: no editable file path found.');
   process.exit(1);
 }
 
@@ -50,7 +50,7 @@ const request = http.request({
   response.on('data', (chunk) => body += chunk);
   response.on('end', () => {
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      console.error(body || `Antigravity external editor failed: HTTP ${response.statusCode}`);
+      console.error(body || `Botix external editor failed: HTTP ${response.statusCode}`);
       process.exit(1);
     }
     try {
@@ -62,7 +62,7 @@ const request = http.request({
   });
 });
 request.on('error', (error) => {
-  console.error(`Antigravity external editor bridge error: ${error.message}`);
+  console.error(`Botix external editor bridge error: ${error.message}`);
   process.exit(1);
 });
 request.write(payload);

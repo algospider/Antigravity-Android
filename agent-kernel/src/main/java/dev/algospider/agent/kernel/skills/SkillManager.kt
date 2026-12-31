@@ -12,8 +12,8 @@ data class SkillDefinition(
 )
 
 /**
- * Port of gemini-cli `SkillManager`: Discovers built-in Android engineering skills + user/project `.agent/skills` and
- * `.gemini/skills` SKILL.md definitions, tracks activated skills per mission, and renders `<available_skills>`.
+ * Discovers built-in Android engineering skills + user/project `.agent/skills` and `.gemini/skills` `SKILL.md`
+ * definitions, tracks activated skills per mission, and renders `<available_skills>`.
  */
 class SkillManager(private val workspaceRootProvider: () -> File, private val globalConfigDir: File? = null) {
     private val builtinSkills =
@@ -50,7 +50,7 @@ class SkillManager(private val workspaceRootProvider: () -> File, private val gl
             SkillDefinition(
                 name = "android-mobile-engineering",
                 description =
-                    "Guidelines for Kotlin, Jetpack Compose, Gradle multi-module Android builds, PRoot/bionic terminal execution, and WebView verification in Antigravity Mobile.",
+                    "Guidelines for Kotlin, Jetpack Compose, Gradle multi-module Android builds, PRoot/bionic terminal execution, and WebView verification in Botix.",
                 location = "builtin://android-mobile-engineering",
                 body =
                     """

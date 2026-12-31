@@ -270,4 +270,35 @@ class ContextAndLoopServicesTest {
         assertThat(respText.length).isLessThan(1_200)
         assertThat(respText).contains("truncated")
     }
+
+    @Test
+    fun `spillService spills on line cap snaps cleanly on lines and expires stale files while validation lists expected schema`() {
+        val spillDir = tempFolder.newFolder("spills_line_retention")
+        val stale =
+            File(spillDir, "old_spill.txt").apply {
+                writeText("old")
+                setLastModified(System.currentTimeMillis() - 10L * 24 * 60 * 60 * 1000)
+            }
+        val service =
+            ToolOutputSpillService(
+                spillDir = spillDir,
+                thresholdChars = 50_000,
+                headChars = 600,
+                tailChars = 600,
+                maxLines = 40,
+            )
+        val payload = (1..120).joinToString("\n") { "row-$it: payload value" }
+        val res = service.maybeSpill("call_lines", "grep_search", payload)
+        assertThat(res.spilledFile).isNotNull()
+        assertThat(res.modelText).contains("120 lines")
+        assertThat(stale.exists()).isFalse()
+
+        val err =
+            dev.algospider.agent.kernel.tools.ToolRegistry.validateRequiredArgs(
+                dev.algospider.agent.kernel.tools.ReadFileTool(),
+                kotlinx.serialization.json.buildJsonObject {},
+            )
+        assertThat(err).contains("Expected parameters:")
+        assertThat(err).contains("Update the arguments and call the tool again.")
+    }
 }

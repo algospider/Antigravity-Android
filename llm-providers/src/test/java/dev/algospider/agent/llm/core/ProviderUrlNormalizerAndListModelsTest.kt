@@ -3,6 +3,8 @@
 package dev.algospider.agent.llm.core
 
 import com.google.common.truth.Truth.assertThat
+import dev.algospider.agent.llm.providers.Modality
+import dev.algospider.agent.llm.providers.ModelAbility
 import dev.algospider.agent.llm.providers.ModelType
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.llm.providers.providers.ClaudeProvider
@@ -212,4 +214,98 @@ class ProviderUrlNormalizerAndListModelsTest {
         assertThat(urls).containsExactly("https://api.anthropic.com/v1/models")
         assertThat(models.single().displayName).isEqualTo("Claude Sonnet 4")
     }
+
+    @Test
+    fun `kilo keyless endpoint detection and model details sort free models first without auth header`(): Unit =
+        runBlocking {
+            assertThat(ProviderUrlNormalizer.isKeylessEndpoint("https://api.kilo.ai/api/gateway")).isTrue()
+            assertThat(ProviderUrlNormalizer.isKeylessEndpoint("https://ai-gateway.kilo.ai/api/v1/chat/completions"))
+                .isTrue()
+            assertThat(ProviderUrlNormalizer.isKeylessEndpoint("http://127.0.0.1:11434/v1")).isTrue()
+            assertThat(ProviderUrlNormalizer.isKeylessEndpoint("https://api.openai.com/v1")).isFalse()
+
+            var authHeaderObserved: String? = null
+            var titleHeaderObserved: String? = null
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val req = chain.request()
+                        authHeaderObserved = req.header("Authorization")
+                        titleHeaderObserved = req.header("X-Title")
+                        val payload =
+                            """
+                            {
+                              "data": [
+                                {
+                                  "id": "google/lyria-4",
+                                  "name": "Google: Lyria 4",
+                                  "isFree": true,
+                                  "architecture": {"output_modalities": ["audio"]}
+                                },
+                                {
+                                  "id": "anthropic/claude-sonnet-4",
+                                  "name": "Anthropic: Claude Sonnet 4",
+                                  "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                                  "supported_parameters": ["tools", "reasoning"]
+                                },
+                                {
+                                  "id": "upstage/solar-mini-4-5-free",
+                                  "name": "Upstage: Solar Mini 4.5 (free)",
+                                  "isFree": true,
+                                  "pricing": {"prompt": "0", "completion": "0"},
+                                  "supported_parameters": ["tools"]
+                                },
+                                {
+                                  "id": "nvidia/nemotron-3.5-super-vl:free",
+                                  "name": "NVIDIA: Nemotron 3.5 Super VL (free)",
+                                  "isFree": true,
+                                  "supported_parameters": ["tools", "reasoning"],
+                                  "architecture": {"input_modalities": ["text", "image"]}
+                                },
+                                {
+                                  "id": "kilo-auto/free",
+                                  "name": "Kilo Auto (free)",
+                                  "isFree": true,
+                                  "supported_parameters": ["tools", "reasoning"]
+                                }
+                              ]
+                            }
+                            """
+                                .trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(payload.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    .build()
+
+            val models =
+                OpenAIProvider(client)
+                    .listModels(
+                        ProviderSetting.OpenAI(
+                            name = "Kilo Gateway",
+                            apiKey = "",
+                            baseUrl = "https://api.kilo.ai/api/gateway",
+                        )
+                    )
+
+            assertThat(authHeaderObserved).isNull()
+            assertThat(titleHeaderObserved).isEqualTo("Botix")
+            assertThat(models.map { it.modelId })
+                .containsExactly(
+                    "kilo-auto/free",
+                    "upstage/solar-mini-4-5-free",
+                    "nvidia/nemotron-3.5-super-vl:free",
+                    "anthropic/claude-sonnet-4",
+                    "google/lyria-4",
+                )
+                .inOrder()
+            assertThat(models[0].isFree).isTrue()
+            assertThat(models[2].inputModalities).contains(Modality.IMAGE)
+            assertThat(models[2].abilities).containsAtLeast(ModelAbility.TOOL, ModelAbility.REASONING)
+            assertThat(models[3].isFree).isFalse()
+        }
 }

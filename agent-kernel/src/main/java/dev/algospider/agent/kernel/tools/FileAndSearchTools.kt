@@ -2,6 +2,8 @@ package dev.algospider.agent.kernel.tools
 
 import dev.algospider.agent.kernel.confirmation.ConfirmationUiDetails
 import dev.algospider.agent.kernel.context.HistoryPart
+import dev.algospider.agent.kernel.fs.FileMutationSupport
+import dev.algospider.agent.kernel.fs.InlinePostEditVerifier
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEvaluationRequest
 import dev.algospider.agent.kernel.policy.ToolKind
@@ -9,26 +11,36 @@ import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.boolVal
 import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.intVal
 import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.str
 import dev.algospider.agent.llm.models.InputSchema
+import dev.algospider.agent.workspace.NativeWorkspaceBridge
 import dev.algospider.agent.workspace.PathSafety
 import dev.algospider.agent.workspace.WorkspaceDiscovery
 import dev.algospider.agent.workspace.WorkspaceFiles
 import java.io.File
+import java.io.FileInputStream
 import java.util.Base64
-import kotlin.math.min
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 private const val MAX_LINE_LEN = 2000
 private const val DEFAULT_MAX_LINES = 2000
+private const val READ_MAX_BYTES = 50 * 1024
+private const val GREP_MAX_BYTES = 50 * 1024
+private const val BINARY_SNIFF_BYTES = 8 * 1024
 
-private fun formatWithLineNumbers(lines: List<String>, startLineOneBased: Int): String =
-    lines
-        .mapIndexed { idx, line ->
-            val trimmed = if (line.length > MAX_LINE_LEN) line.take(MAX_LINE_LEN) + "... [line truncated]" else line
-            "${startLineOneBased + idx} | $trimmed"
-        }
-        .joinToString("\n")
+private fun formatLineNumbered(lineNumberOneBased: Int, line: String): String {
+    val trimmed = if (line.length > MAX_LINE_LEN) line.take(MAX_LINE_LEN) + "... [line truncated]" else line
+    return "$lineNumberOneBased | $trimmed"
+}
+
+private fun containsNullByteHeader(file: File): Boolean {
+    val buf = ByteArray(BINARY_SNIFF_BYTES)
+    val n = FileInputStream(file).use { it.read(buf) }
+    for (i in 0 until n.coerceAtLeast(0)) {
+        if (buf[i] == 0.toByte()) return true
+    }
+    return false
+}
 
 private fun appendJitIfFound(content: String, context: ToolExecutionContext, targetFile: File): String {
     val jit = context.memoryManager.discoverJitContext(targetFile)
@@ -49,7 +61,7 @@ class ReadFileTool : DeclarativeTool {
     override fun schema(): InputSchema =
         schemaObj(required = listOf("file_path")) {
             strProp("file_path", "Path to the file to read (relative to workspace or absolute inside allowed roots).")
-            intProp("start_line", "Optional 1-based start line.")
+            intProp("start_line", "Optional 1-based start line (or negative N to read the last N lines).")
             intProp("end_line", "Optional 1-based end line (inclusive).")
         }
 
@@ -85,13 +97,16 @@ class ReadFileTool : DeclarativeTool {
                             if (f.isAbsolute && f.exists() && f.isFile) f else null
                         }
                         ?: return ToolExecutionResult(
-                            "Error: File not found or outside allowed root: $rawPath",
+                            recoverMissingPathMessage(root, rawPath, outsideRoot = true),
                             isError = true,
                         )
 
                 if (!file.exists() || !file.isFile) {
                     context.fileObservationTracker.recordObserved(file)
-                    return ToolExecutionResult("Error: File not found: $rawPath", isError = true)
+                    return ToolExecutionResult(
+                        recoverMissingPathMessage(root, rawPath, attemptedFile = file),
+                        isError = true,
+                    )
                 }
 
                 context.fileObservationTracker.recordObserved(file)
@@ -123,22 +138,247 @@ class ReadFileTool : DeclarativeTool {
                     )
                 }
 
-                val allLines =
-                    runCatching { file.readLines() }
+                val looksBinary = runCatching { containsNullByteHeader(file) }.getOrDefault(false)
+                if (looksBinary) {
+                    return ToolExecutionResult(
+                        "Cannot read binary file $rawPath as text (${file.length()} bytes, null bytes detected).",
+                        isError = true,
+                    )
+                }
+
+                val streamResult =
+                    runCatching { streamFilePage(file, startLine, endLine) }
                         .getOrElse {
                             return ToolExecutionResult("Error reading file $rawPath: ${it.message}", isError = true)
                         }
-                val start = (startLine ?: 1).coerceIn(1, maxOf(1, allLines.size))
-                val defaultEnd = min(allLines.size, start + DEFAULT_MAX_LINES - 1)
-                val end = (endLine ?: defaultEnd).coerceIn(start, maxOf(start, allLines.size))
-                val slice =
-                    if (allLines.isEmpty()) emptyList() else allLines.subList(start - 1, min(end, allLines.size))
-                val header = "File: ${file.name} (lines $start-$end of ${allLines.size})"
-                val formatted = "$header\n${formatWithLineNumbers(slice, start)}"
-                val finalOut = appendJitIfFound(formatted.truncateWithNotice(45_000), context, file)
+                val finalOut = appendJitIfFound(streamResult, context, file)
                 return ToolExecutionResult(finalOut)
             }
         }
+    }
+
+    private fun streamFilePage(file: File, startLine: Int?, endLine: Int?): String {
+        val tailMode = startLine != null && startLine < 0
+        val tailKeep = if (startLine != null && startLine < 0) (-startLine).coerceIn(1, DEFAULT_MAX_LINES) else 40
+        val desiredStart = (startLine ?: 1).coerceAtLeast(1)
+        val desiredEnd =
+            if (tailMode) Int.MAX_VALUE
+            else (endLine ?: (desiredStart + DEFAULT_MAX_LINES - 1)).coerceAtLeast(desiredStart)
+
+        val tailBuffer = ArrayDeque<Pair<Int, String>>(tailKeep)
+        val pageLines = ArrayList<Pair<Int, String>>()
+        var pageBytes = 0
+        var byteCapped = false
+        var totalLines = 0
+
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                totalLines++
+                if (tailBuffer.size >= tailKeep) {
+                    tailBuffer.removeFirst()
+                }
+                tailBuffer.addLast(totalLines to rawLine)
+
+                if (!tailMode && totalLines in desiredStart..desiredEnd && !byteCapped) {
+                    val formatted = formatLineNumbered(totalLines, rawLine)
+                    val entryBytes = formatted.toByteArray(Charsets.UTF_8).size + 1
+                    if (pageLines.isNotEmpty() && pageBytes + entryBytes > READ_MAX_BYTES) {
+                        byteCapped = true
+                    } else {
+                        pageLines.add(totalLines to formatted)
+                        pageBytes += entryBytes
+                        if (pageBytes >= READ_MAX_BYTES) {
+                            byteCapped = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if (totalLines == 0) {
+            return "File: ${file.name} (empty, 0 lines)"
+        }
+
+        if (tailMode) {
+            val selected = ArrayList<Pair<Int, String>>()
+            var bytes = 0
+            var capped = false
+            val limitEnd = endLine ?: totalLines
+            for ((lineNo, rawLine) in tailBuffer) {
+                if (lineNo > limitEnd) continue
+                val formatted = formatLineNumbered(lineNo, rawLine)
+                val entryBytes = formatted.toByteArray(Charsets.UTF_8).size + 1
+                if (selected.isNotEmpty() && bytes + entryBytes > READ_MAX_BYTES) {
+                    capped = true
+                    break
+                }
+                selected.add(lineNo to formatted)
+                bytes += entryBytes
+            }
+            val startShown = selected.firstOrNull()?.first ?: totalLines
+            val endShown = selected.lastOrNull()?.first ?: startShown
+            return buildString {
+                append("File: ").append(file.name)
+                append(" (tail lines ")
+                    .append(startShown)
+                    .append('-')
+                    .append(endShown)
+                    .append(" of ")
+                    .append(totalLines)
+                    .append(')')
+                if (capped) append(" [page byte limit reached]")
+                append('\n')
+                append(selected.joinToString("\n") { it.second })
+                if (endShown < totalLines) {
+                    append("\n[More content available: call read_file with start_line=")
+                        .append(endShown + 1)
+                        .append(']')
+                }
+            }
+        }
+
+        if (desiredStart > totalLines) {
+            val fallback = tailBuffer.map { (ln, txt) -> ln to formatLineNumbered(ln, txt) }
+            val startShown = fallback.firstOrNull()?.first ?: 1
+            val endShown = fallback.lastOrNull()?.first ?: totalLines
+            return buildString {
+                append("File: ").append(file.name)
+                append(" (requested start_line=").append(desiredStart).append(" exceeds ").append(totalLines)
+                append(" lines; showing tail lines ")
+                    .append(startShown)
+                    .append('-')
+                    .append(endShown)
+                    .append(" of ")
+                    .append(totalLines)
+                    .append(")\n")
+                append(fallback.joinToString("\n") { it.second })
+            }
+        }
+
+        val startShown = pageLines.firstOrNull()?.first ?: desiredStart
+        val endShown = pageLines.lastOrNull()?.first ?: startShown
+        return buildString {
+            append("File: ").append(file.name)
+            append(" (lines ")
+                .append(startShown)
+                .append('-')
+                .append(endShown)
+                .append(" of ")
+                .append(totalLines)
+                .append(')')
+            if (byteCapped) append(" [byte limit 50 KiB reached]")
+            append('\n')
+            append(pageLines.joinToString("\n") { it.second })
+            if (endShown < totalLines) {
+                append("\n[More content available: call read_file with start_line=").append(endShown + 1).append(']')
+            }
+        }
+    }
+
+    /**
+     * Recovers from wrong-root paths (such as `/sdcard/Projects/<ws>/...` when the active workspace is POSIX), case
+     * mismatches, and moved folders.
+     */
+    private fun recoverMissingPathMessage(
+        root: File,
+        rawPath: String,
+        attemptedFile: File? = null,
+        outsideRoot: Boolean = false,
+    ): String {
+        val suggestions = LinkedHashSet<String>()
+        val normInput = rawPath.replace('\\', '/').trim()
+
+        // 1. Cross-root reroot check (e.g. wrong workspace root prefix carrying same project name or subpath).
+        val segments = normInput.split('/').filter { it.isNotBlank() }
+        val rootName = root.name
+        val wsIdx = segments.indexOfFirst { it.equals(rootName, ignoreCase = true) }
+        if (wsIdx >= 0 && wsIdx < segments.lastIndex) {
+            val relCandidate = segments.subList(wsIdx + 1, segments.size).joinToString("/")
+            val resolved = PathSafety.resolveSafePath(root, relCandidate)
+            if (resolved != null && resolved.exists() && resolved.isFile) {
+                suggestions.add("$relCandidate (rerooted to active workspace)")
+            }
+        }
+
+        // 2. Check sibling matches & nearest existing parent inside workspace.
+        val probeFile = attemptedFile ?: File(root, normInput.trimStart('/'))
+        val targetName = probeFile.name
+        val parent = probeFile.parentFile
+        var missingAncestorMessage: String? = null
+        if (parent != null) {
+            if (parent.exists() && parent.isDirectory) {
+                val entries = parent.listFiles()?.toList().orEmpty()
+                val canonicalTarget = targetName.lowercase().replace(Regex("[^a-z0-9]"), "")
+                entries
+                    .filter { it.isFile }
+                    .sortedByDescending { entry ->
+                        when {
+                            entry.name.equals(targetName, ignoreCase = true) -> 1.0
+                            entry.name.lowercase().replace(Regex("[^a-z0-9]"), "") == canonicalTarget -> 0.95
+                            else -> diceSimilarity(entry.name.lowercase(), targetName.lowercase())
+                        }
+                    }
+                    .take(3)
+                    .forEach { entry ->
+                        val sim =
+                            if (entry.name.equals(targetName, ignoreCase = true)) 1.0
+                            else diceSimilarity(entry.name.lowercase(), targetName.lowercase())
+                        if (sim >= 0.45) {
+                            suggestions.add(PathSafety.relativePath(root, entry))
+                        }
+                    }
+            } else {
+                var child: File = parent
+                var anc: File? = parent.parentFile
+                while (anc != null && !anc.exists() && anc.absolutePath.startsWith(root.absolutePath)) {
+                    child = anc
+                    anc = anc.parentFile
+                }
+                if (anc != null && anc.exists() && anc.isDirectory) {
+                    val ancRel = PathSafety.relativePath(root, anc).ifBlank { "." }
+                    missingAncestorMessage =
+                        "The folder '${PathSafety.relativePath(root, child)}' does not exist. Nearest existing folder: '$ancRel'."
+                    val childSim =
+                        anc.listFiles()
+                            .orEmpty()
+                            .filter { diceSimilarity(it.name.lowercase(), child.name.lowercase()) >= 0.45 }
+                            .take(3)
+                    childSim.forEach { suggestions.add(PathSafety.relativePath(root, it)) }
+                }
+            }
+        }
+
+        return buildString {
+                append(
+                    if (outsideRoot && suggestions.isEmpty())
+                        "Error: File not found or outside workspace root (${root.absolutePath}): $rawPath"
+                    else "Error: File not found: $rawPath"
+                )
+                missingAncestorMessage?.let { append("\n").append(it) }
+                if (suggestions.isNotEmpty()) {
+                    append("\nDid you mean:\n")
+                    suggestions.take(3).forEach { append("- ").append(it).append('\n') }
+                }
+            }
+            .trimEnd()
+    }
+
+    private fun diceSimilarity(a: String, b: String): Double {
+        if (a.length < 2 || b.length < 2) return if (a == b) 1.0 else 0.0
+        val aPairs = a.windowed(2).groupingBy { it }.eachCount()
+        val bPairs = b.windowed(2)
+        var hits = 0
+        val used = HashMap<String, Int>()
+        for (p in bPairs) {
+            val avail = aPairs[p] ?: 0
+            val cur = used[p] ?: 0
+            if (cur < avail) {
+                hits++
+                used[p] = cur + 1
+            }
+        }
+        return (2.0 * hits) / ((a.length - 1) + (b.length - 1))
     }
 }
 
@@ -238,17 +478,9 @@ class WriteFileTool : DeclarativeTool {
             override val isParallelizable = false
             override val waitForPrevious = waitPrev
 
-            override fun getDisplayTitle() = "Write $rawPath"
+            override fun getDisplayTitle() = "Write ${ToolPathResolver.sanitizeDisplayPath(rawPath)}"
 
-            private fun resolveTarget(): File {
-                val root = context.workspaceRootProvider()
-                val f = File(rawPath)
-                if (f.isAbsolute && f.canonicalPath.startsWith(context.plansDir.canonicalPath)) {
-                    return f
-                }
-                return PathSafety.resolveSafePath(root, rawPath, listOf(context.plansDir))
-                    ?: throw SecurityException("Target path outside workspace: $rawPath")
-            }
+            private fun resolveTarget(): File = ToolPathResolver.resolveWritablePath(rawPath, context)
 
             override fun getPolicyRequest(tainted: Boolean): PolicyEvaluationRequest {
                 val resolved = runCatching { resolveTarget().absolutePath }.getOrDefault(rawPath)
@@ -295,40 +527,58 @@ class WriteFileTool : DeclarativeTool {
                         .getOrElse {
                             return ToolExecutionResult("Error resolving path $rawPath: ${it.message}", isError = true)
                         }
-                val isPlansFile =
-                    runCatching { target.canonicalPath.startsWith(context.plansDir.canonicalPath) }.getOrDefault(false)
-                if (!isPlansFile) {
-                    context.fileObservationTracker.verifyCanWrite(target)?.let { err ->
-                        return ToolExecutionResult(err, isError = true)
+                return FileMutationSupport.withFileLocks(listOf(target)) {
+                    val isPlansFile = ToolPathResolver.isInsidePlansDir(target, context.plansDir)
+                    if (!isPlansFile) {
+                        context.fileObservationTracker.verifyCanWrite(target)?.let { err ->
+                            return@withFileLocks ToolExecutionResult(err, isError = true)
+                        }
                     }
-                }
-                val oldText = if (target.exists() && target.isFile) target.readText() else ""
-                target.parentFile?.mkdirs()
-                target.writeText(finalContent)
-                context.fileObservationTracker.recordObserved(target)
-                if (isBuildFileName(target.name)) {
-                    context.modifiedBuildFiles.add(target.absolutePath)
-                }
-                val (diff, added, removed) = WorkspaceFiles.computeUnifiedDiff(rawPath, oldText, finalContent)
-                val out =
-                    appendJitIfFound(
-                        "Wrote ${target.absolutePath} (+$added/-$removed lines).\n\n```diff\n$diff\n```",
-                        context,
-                        target,
+                    var existingBom: Boolean? = null
+                    val beforeExisted = target.exists() && target.isFile
+                    val oldText =
+                        if (beforeExisted) {
+                            val editable =
+                                FileMutationSupport.readEditableText(target).getOrElse { err ->
+                                    return@withFileLocks ToolExecutionResult(
+                                        err.message ?: "Error reading $rawPath",
+                                        isError = true,
+                                    )
+                                }
+                            existingBom = editable.hasBom
+                            editable.text
+                        } else {
+                            ""
+                        }
+                    FileMutationSupport.writeAtomicTextPreservingBom(target, finalContent, existingBom)
+                    context.fileObservationTracker.recordObserved(target)
+                    context.turnDiffTracker?.recordEdit(target, beforeExisted, oldText, finalContent)
+                    if (isBuildFileName(target.name)) {
+                        context.modifiedBuildFiles.add(target.absolutePath)
+                    }
+                    val (diff, added, removed) = WorkspaceFiles.computeUnifiedDiff(rawPath, oldText, finalContent)
+                    val postEditDiag =
+                        InlinePostEditVerifier.verifyEdit(target.name, oldText, finalContent).formatToolSuffix()
+                    val out =
+                        appendJitIfFound(
+                            "Wrote ${target.absolutePath} (+$added/-$removed lines).\n\n```diff\n$diff\n```$postEditDiag",
+                            context,
+                            target,
+                        )
+                    ToolExecutionResult(
+                        llmContent = out,
+                        displayMarkdown = diff,
+                        modifiedFiles = listOf(target.absolutePath),
                     )
-                return ToolExecutionResult(
-                    llmContent = out,
-                    displayMarkdown = diff,
-                    modifiedFiles = listOf(target.absolutePath),
-                )
+                }
             }
         }
     }
 }
 
 /**
- * Port of gemini-cli `EditTool` (`replace`): supports Exact -> Flexible indent-preserving -> Regex token-spaced ->
- * Levenshtein Fuzzy matching recovery, plus omission placeholder rejection.
+ * Targeted edit tool (`replace`): supports Exact -> Flexible indent-preserving -> Regex token-spaced -> Levenshtein
+ * Fuzzy matching recovery, plus omission placeholder rejection.
  */
 class ReplaceTool : DeclarativeTool {
     override val name = "replace"
@@ -361,15 +611,9 @@ class ReplaceTool : DeclarativeTool {
             override val isParallelizable = false
             override val waitForPrevious = waitPrev
 
-            override fun getDisplayTitle() = "Edit $rawPath"
+            override fun getDisplayTitle() = "Edit ${ToolPathResolver.sanitizeDisplayPath(rawPath)}"
 
-            private fun resolveTarget(): File {
-                val root = context.workspaceRootProvider()
-                val f = File(rawPath)
-                if (f.isAbsolute && f.canonicalPath.startsWith(context.plansDir.canonicalPath)) return f
-                return PathSafety.resolveSafePath(root, rawPath, listOf(context.plansDir))
-                    ?: throw SecurityException("Target path outside workspace: $rawPath")
-            }
+            private fun resolveTarget(): File = ToolPathResolver.resolveWritablePath(rawPath, context)
 
             override fun getPolicyRequest(tainted: Boolean): PolicyEvaluationRequest {
                 val resolved = runCatching { resolveTarget().absolutePath }.getOrDefault(rawPath)
@@ -417,55 +661,73 @@ class ReplaceTool : DeclarativeTool {
                         .getOrElse {
                             return ToolExecutionResult("Error resolving path $rawPath: ${it.message}", isError = true)
                         }
-                if (!target.exists() || !target.isFile) {
-                    context.fileObservationTracker.recordObserved(target)
-                    return ToolExecutionResult("Error: File not found: $rawPath", isError = true)
-                }
-                val isPlansFile =
-                    runCatching { target.canonicalPath.startsWith(context.plansDir.canonicalPath) }.getOrDefault(false)
-                if (!isPlansFile) {
-                    context.fileObservationTracker.verifyCanEdit(target)?.let { err ->
-                        return ToolExecutionResult(err, isError = true)
+                return FileMutationSupport.withFileLocks(listOf(target)) {
+                    if (!target.exists() || !target.isFile) {
+                        context.fileObservationTracker.recordObserved(target)
+                        return@withFileLocks ToolExecutionResult("Error: File not found: $rawPath", isError = true)
                     }
-                }
-                val current = target.readText()
-                val replacement =
-                    calculateReplacement(current, oldString, effectiveNew, allowMultiple)
-                        ?: run {
-                            val hint = buildMissHint(rawPath, current, oldString, effectiveNew)
-                            return ToolExecutionResult(
-                                llmContent =
-                                    buildString {
-                                        append("Error: `old_string` did not match cleanly in $rawPath.")
-                                        if (hint.isNotBlank()) {
-                                            append('\n').append(hint)
-                                        } else {
-                                            append(
-                                                " Re-read surrounding lines with `read_file` and verify exact indentation and multiple occurrences."
-                                            )
-                                        }
-                                    },
+                    val isPlansFile = ToolPathResolver.isInsidePlansDir(target, context.plansDir)
+                    if (!isPlansFile) {
+                        context.fileObservationTracker.verifyCanEdit(target)?.let { err ->
+                            return@withFileLocks ToolExecutionResult(err, isError = true)
+                        }
+                    }
+                    val editable =
+                        FileMutationSupport.readEditableText(target).getOrElse { err ->
+                            return@withFileLocks ToolExecutionResult(
+                                err.message ?: "Error reading $rawPath",
                                 isError = true,
                             )
                         }
-                val (updatedText, strategy) = replacement
-                target.writeText(updatedText)
-                context.fileObservationTracker.recordObserved(target)
-                if (isBuildFileName(target.name)) {
-                    context.modifiedBuildFiles.add(target.absolutePath)
-                }
-                val (diff, added, removed) = WorkspaceFiles.computeUnifiedDiff(rawPath, current, updatedText)
-                val out =
-                    appendJitIfFound(
-                        "Edited ${target.absolutePath} using $strategy strategy (+$added/-$removed lines).\n\n```diff\n$diff\n```",
-                        context,
-                        target,
+                    val current = editable.text
+                    val replacement =
+                        calculateReplacement(current, oldString, effectiveNew, allowMultiple)
+                            ?: run {
+                                val dupHint = if (!allowMultiple) findDuplicateMatchesHint(current, oldString) else ""
+                                val hint =
+                                    if (dupHint.isNotBlank()) dupHint
+                                    else buildMissHint(rawPath, current, oldString, effectiveNew)
+                                return@withFileLocks ToolExecutionResult(
+                                    llmContent =
+                                        buildString {
+                                            if (dupHint.isNotBlank()) {
+                                                append("Error: `old_string` matched multiple locations in $rawPath.")
+                                            } else {
+                                                append("Error: `old_string` did not match cleanly in $rawPath.")
+                                            }
+                                            if (hint.isNotBlank()) {
+                                                append('\n').append(hint)
+                                            } else {
+                                                append(
+                                                    " Re-read surrounding lines with `read_file` and verify exact indentation and multiple occurrences."
+                                                )
+                                            }
+                                        },
+                                    isError = true,
+                                )
+                            }
+                    val (updatedText, strategy) = replacement
+                    FileMutationSupport.writeAtomicTextPreservingBom(target, updatedText, editable.hasBom)
+                    context.fileObservationTracker.recordObserved(target)
+                    context.turnDiffTracker?.recordEdit(target, beforeExisted = true, current, updatedText)
+                    if (isBuildFileName(target.name)) {
+                        context.modifiedBuildFiles.add(target.absolutePath)
+                    }
+                    val (diff, added, removed) = WorkspaceFiles.computeUnifiedDiff(rawPath, current, updatedText)
+                    val postEditDiag =
+                        InlinePostEditVerifier.verifyEdit(target.name, current, updatedText).formatToolSuffix()
+                    val out =
+                        appendJitIfFound(
+                            "Edited ${target.absolutePath} using $strategy strategy (+$added/-$removed lines).\n\n```diff\n$diff\n```$postEditDiag",
+                            context,
+                            target,
+                        )
+                    ToolExecutionResult(
+                        llmContent = out,
+                        displayMarkdown = diff,
+                        modifiedFiles = listOf(target.absolutePath),
                     )
-                return ToolExecutionResult(
-                    llmContent = out,
-                    displayMarkdown = diff,
-                    modifiedFiles = listOf(target.absolutePath),
-                )
+                }
             }
         }
     }
@@ -490,7 +752,7 @@ class ReplaceTool : DeclarativeTool {
         }
         if (exactCount > 1) return null
 
-        // 2. Unicode quote/dash/space normalized match (opencode edit.ts)
+        // 2. Unicode quote/dash/space normalized match
         val normMatchCurrent = normalizeTypography(normCurrent)
         val normMatchOld = normalizeTypography(normOld)
         val normCount = countOccurrences(normMatchCurrent, normMatchOld)
@@ -584,8 +846,55 @@ class ReplaceTool : DeclarativeTool {
         return count
     }
 
-    private fun restoreLineEndings(original: String, modified: String): String =
-        if (original.contains("\r\n")) modified.replace("\n", "\r\n") else modified
+    private fun restoreLineEndings(original: String, modified: String): String {
+        if (!original.contains("\r\n")) return modified
+        val origHasBareLf = Regex("""(?<!\r)\n""").containsMatchIn(original)
+        if (!origHasBareLf) return modified.replace("\n", "\r\n")
+
+        // Mixed CRLF/LF file: isolate the changed region by stripping unchanged prefix/suffix lines,
+        // preserve per-line endings via LCS in that region, and reattach untouched lines verbatim.
+        val origTokens =
+            Regex("""[^\n]*(?:\r?\n|$)""").findAll(original).map { it.value }.filter { it.isNotEmpty() }.toList()
+        val modLines = modified.split('\n')
+        if (origTokens.isEmpty() || modLines.isEmpty()) {
+            return FileMutationSupport.preserveRegionEndings(original, modified, "\n")
+        }
+
+        val origBare = original.split(Regex("""\r?\n"""))
+        var prefix = 0
+        val minSize = minOf(origBare.size, modLines.size)
+        while (prefix < minSize && origBare[prefix] == modLines[prefix]) {
+            prefix++
+        }
+        var suffix = 0
+        while (
+            suffix < (minSize - prefix) &&
+                origBare[origBare.lastIndex - suffix] == modLines[modLines.lastIndex - suffix]
+        ) {
+            suffix++
+        }
+
+        val origMidEnd = (origBare.size - suffix).coerceAtLeast(prefix)
+        val modMidEnd = (modLines.size - suffix).coerceAtLeast(prefix)
+        val prefixText = origTokens.take(prefix).joinToString("")
+        val midOrigText = origTokens.subList(prefix, origMidEnd.coerceAtMost(origTokens.size)).joinToString("")
+        val midModText = modLines.subList(prefix, modMidEnd).joinToString("\n")
+        val suffixPrefix = if (suffix > 0 && modMidEnd > prefix) "\n" else ""
+        val fallbackMid =
+            if (midOrigText.isNotEmpty()) {
+                FileMutationSupport.preserveRegionEndings(midOrigText, midModText + suffixPrefix, "\n")
+            } else {
+                midModText + suffixPrefix
+            }
+        val suffixStart = origBare.size - suffix
+        val suffixText =
+            if (suffix > 0 && suffixStart < origTokens.size) {
+                origTokens.subList(suffixStart, origTokens.size).joinToString("")
+            } else {
+                ""
+            }
+        return prefixText + fallbackMid + suffixText
+    }
 
     private fun levenshtein(a: String, b: String): Int {
         if (a == b) return 0
@@ -613,7 +922,7 @@ class ReplaceTool : DeclarativeTool {
             .replace(Regex("[‐‑‒–—―−]"), "-")
             .replace(Regex("[\\u00A0\\u2002-\\u200A\\u202F\\u205F\\u3000]"), " ")
 
-    /** Port of opencode `missHint`: reports already-applied replacement or closest numbered lines in file. */
+    /** Reports already-applied replacement or closest numbered lines in file when an edit target misses. */
     private fun buildMissHint(rawPath: String, source: String, oldString: String, newString: String): String {
         val view = source.replace("\r\n", "\n")
         val normalizedView = normalizeTypography(view)
@@ -640,15 +949,17 @@ class ReplaceTool : DeclarativeTool {
                 positions[k]?.forEach { pos -> votes[pos - offset] = (votes[pos - offset] ?: 0) + 1 }
             }
         }
-        val best = votes.maxByOrNull { it.value } ?: return ""
-        if (best.value == 0 || best.value * 2 < wanted.coerceAtLeast(1)) return ""
+        val best = votes.maxByOrNull { it.value }
+        if (best == null || best.value == 0 || best.value * 2 < wanted.coerceAtLeast(1)) {
+            return buildShortBigramMissHint(lines, search, key)
+        }
         val matched =
             search.indices.mapNotNull { offset ->
                 val idx = best.key + offset
                 val k = key(search[offset])
                 if (k.isNotEmpty() && idx in lines.indices && key(lines[idx]) == k) idx else null
             }
-        if (matched.isEmpty()) return ""
+        if (matched.isEmpty()) return buildShortBigramMissHint(lines, search, key)
         val from = matched.first()
         val toExclusive = (matched.last() + 1).coerceAtMost(from + 12).coerceAtMost(lines.size)
         return buildString {
@@ -656,6 +967,99 @@ class ReplaceTool : DeclarativeTool {
                 for (i in from until toExclusive) {
                     val rendered = if (lines[i].length > 200) lines[i].take(200) + "…" else lines[i]
                     appendLine("${i + 1}: $rendered")
+                }
+            }
+            .trim()
+    }
+
+    /** Dice bigram fallback when 1-to-3 line edits miss line voting. */
+    private fun buildShortBigramMissHint(lines: List<String>, search: List<String>, key: (String) -> String): String {
+        val trimmed = search.dropWhile { key(it).isEmpty() }.dropLastWhile { key(it).isEmpty() }
+        if (trimmed.isEmpty() || trimmed.size > 3) return ""
+        val needle = trimmed.map(key).joinToString(" ").trim()
+        if (needle.length < 6 || needle.length > 400 || needle.none { it.isLetterOrDigit() }) return ""
+        val scanLimit = minOf(lines.size, 2_500) - trimmed.size + 1
+        var bestIdx = -1
+        var bestScore = 0.60
+        for (i in 0 until scanLimit) {
+            val cand =
+                if (trimmed.size == 1) key(lines[i])
+                else (0 until trimmed.size).joinToString(" ") { off -> key(lines[i + off]) }.trim()
+            if (cand.isEmpty() || cand.length > 400) continue
+            val ratio = cand.length.toDouble() / needle.length.toDouble()
+            if (ratio < 0.4 || ratio > 2.5) continue
+            val score = lineDiceSimilarity(needle, cand)
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        if (bestIdx < 0) return ""
+        val toExclusive = (bestIdx + trimmed.size).coerceAtMost(lines.size)
+        return buildString {
+                appendLine("Closest lines in file:")
+                for (i in bestIdx until toExclusive) {
+                    val rendered = if (lines[i].length > 200) lines[i].take(200) + "…" else lines[i]
+                    appendLine("${i + 1}: $rendered")
+                }
+            }
+            .trim()
+    }
+
+    private fun lineDiceSimilarity(a: String, b: String): Double {
+        if (a.length < 2 || b.length < 2) return if (a == b) 1.0 else 0.0
+        val aBigrams = a.windowed(2).groupingBy { it }.eachCount()
+        var hits = 0
+        val used = HashMap<String, Int>()
+        for (bg in b.windowed(2)) {
+            val avail = aBigrams[bg] ?: 0
+            val cur = used[bg] ?: 0
+            if (cur < avail) {
+                hits++
+                used[bg] = cur + 1
+            }
+        }
+        return (2.0 * hits) / ((a.length - 1) + (b.length - 1))
+    }
+
+    /** Lists line numbers of duplicate occurrences so next edit is unique. */
+    private fun findDuplicateMatchesHint(source: String, oldString: String): String {
+        if (oldString.isEmpty()) return ""
+        val view = source.replace("\r\n", "\n")
+        val needle = oldString.replace("\r\n", "\n")
+        val lineStarts = mutableListOf(0)
+        var nl = view.indexOf('\n')
+        while (nl != -1) {
+            lineStarts.add(nl + 1)
+            nl = view.indexOf('\n', nl + 1)
+        }
+        val linesByCount = LinkedHashMap<Int, Int>()
+        var searchPos = 0
+        while (true) {
+            val hit = view.indexOf(needle, searchPos)
+            if (hit < 0) break
+            var anchor = hit
+            while (anchor < view.length && (view[anchor] == '\n' || view[anchor] == '\r')) anchor++
+            val bs = lineStarts.binarySearch(anchor)
+            val lineIdx = if (bs >= 0) bs else (-bs - 2).coerceAtLeast(0)
+            linesByCount[lineIdx] = (linesByCount[lineIdx] ?: 0) + 1
+            searchPos = hit + needle.length.coerceAtLeast(1)
+        }
+        val totalMatches = linesByCount.values.sum()
+        if (totalMatches <= 1) return ""
+        val lines = view.split('\n')
+        return buildString {
+                appendLine(
+                    "Found $totalMatches matches; include more surrounding context or pass `allow_multiple=true`:"
+                )
+                linesByCount.entries.take(5).forEach { (lineIdx, cnt) ->
+                    val raw = lines.getOrElse(lineIdx) { "" }.trim()
+                    val snippet = if (raw.length > 100) raw.take(100) + "…" else raw
+                    val suffix = if (cnt > 1) " ($cnt matches)" else ""
+                    appendLine("${lineIdx + 1}: $snippet$suffix")
+                }
+                if (linesByCount.size > 5) {
+                    appendLine("... and ${linesByCount.size - 5} more matching lines.")
                 }
             }
             .trim()
@@ -701,12 +1105,25 @@ class DeleteFileTool : DeclarativeTool {
                 targetApprovalMode: ApprovalMode?,
                 onLiveOutput: suspend (String) -> Unit,
             ): ToolExecutionResult {
+                val root = context.workspaceRootProvider()
+                val targetFile = PathSafety.resolveSafePath(root, rawPath)
+                val beforeDelete =
+                    if (targetFile != null && targetFile.isFile) {
+                        runCatching { targetFile.readText() }.getOrNull()
+                    } else {
+                        null
+                    }
                 val msg =
-                    runCatching { WorkspaceFiles.deletePath(context.workspaceRootProvider(), rawPath) }
+                    runCatching { WorkspaceFiles.deletePath(root, rawPath) }
                         .getOrElse {
                             return ToolExecutionResult("Delete failed: ${it.message}", isError = true)
                         }
-                return ToolExecutionResult(msg)
+                val isErr = msg.startsWith("error:")
+                if (!isErr && targetFile != null && beforeDelete != null) {
+                    context.fileObservationTracker.recordObserved(targetFile)
+                    context.turnDiffTracker?.recordDelete(targetFile, beforeDelete)
+                }
+                return ToolExecutionResult(msg, isError = isErr)
             }
         }
     }
@@ -865,46 +1282,122 @@ class GrepSearchTool : DeclarativeTool {
                 val root = context.workspaceRootProvider()
                 val searchRoot =
                     if (!dirPath.isNullOrBlank()) PathSafety.resolveSafePath(root, dirPath) ?: root else root
-                val effectiveQuery = if (fixedStrings) Regex.escape(patternRaw) else patternRaw
-                val regex =
-                    runCatching {
-                            val opts = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-                            Regex(effectiveQuery, opts)
-                        }
-                        .getOrNull() ?: return ToolExecutionResult("Invalid regex pattern: $patternRaw", isError = true)
-
-                val hits = mutableListOf<String>()
+                val groupedHits = LinkedHashMap<String, MutableList<Pair<Int, String>>>()
+                var totalMatches = 0
                 val matchedFiles = LinkedHashSet<String>()
-                val candidateFiles =
-                    if (!includePattern.isNullOrBlank()) {
-                        WorkspaceDiscovery.globFiles(
-                            searchRoot,
-                            includePattern,
-                            respectIgnoreFiles = true,
-                            maxResults = 2000,
+
+                val nativeGrep =
+                    if (NativeWorkspaceBridge.isAvailable) {
+                        NativeWorkspaceBridge.grepSearch(
+                            rootPath = root.absolutePath,
+                            subPath = searchRoot.absolutePath,
+                            query = patternRaw,
+                            includeGlob = includePattern.orEmpty(),
+                            caseSensitive = caseSensitive,
+                            fixedStrings = fixedStrings,
+                            maxMatches = maxTotal,
                         )
-                    } else if (searchRoot.isFile) {
-                        listOf(searchRoot)
                     } else {
-                        WorkspaceDiscovery.globFiles(searchRoot, "**/*", respectIgnoreFiles = true, maxResults = 2000)
+                        null
                     }
 
-                for (file in candidateFiles) {
-                    if (hits.size >= maxTotal) break
-                    if (file.length() > 1_000_000) continue
-                    val lines = runCatching { file.readLines() }.getOrNull() ?: continue
-                    val rel = runCatching { file.relativeTo(root).invariantSeparatorsPath }.getOrDefault(file.name)
-                    for ((lineIdx, text) in lines.withIndex()) {
-                        if (regex.containsMatchIn(text)) {
-                            matchedFiles.add(rel)
-                            hits.add("$rel:${lineIdx + 1}: ${text.trim().take(240)}")
-                            if (hits.size >= maxTotal) break
+                if (nativeGrep != null) {
+                    if (!nativeGrep.ok) {
+                        return ToolExecutionResult(
+                            nativeGrep.error ?: "Search failed for '$patternRaw'",
+                            isError = true,
+                        )
+                    }
+                    for (hit in nativeGrep.hits) {
+                        matchedFiles.add(hit.file)
+                        groupedHits.getOrPut(hit.file) { mutableListOf() }.add(hit.line.toInt() to hit.preview)
+                        totalMatches++
+                    }
+                } else {
+                    val effectiveQuery = if (fixedStrings) Regex.escape(patternRaw) else patternRaw
+                    val regex =
+                        runCatching {
+                                val opts = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+                                Regex(effectiveQuery, opts)
+                            }
+                            .getOrNull()
+                            ?: return ToolExecutionResult("Invalid regex pattern: $patternRaw", isError = true)
+
+                    val candidateFiles =
+                        if (!includePattern.isNullOrBlank()) {
+                            WorkspaceDiscovery.globFiles(
+                                searchRoot,
+                                includePattern,
+                                respectIgnoreFiles = true,
+                                maxResults = 2000,
+                            )
+                        } else if (searchRoot.isFile) {
+                            listOf(searchRoot)
+                        } else {
+                            WorkspaceDiscovery.globFiles(
+                                searchRoot,
+                                "**/*",
+                                respectIgnoreFiles = true,
+                                maxResults = 2000,
+                            )
+                        }
+
+                    for (file in candidateFiles) {
+                        if (totalMatches >= maxTotal) break
+                        if (file.length() > 1_000_000) continue
+                        val lines = runCatching { file.readLines() }.getOrNull() ?: continue
+                        val rel = runCatching { file.relativeTo(root).invariantSeparatorsPath }.getOrDefault(file.name)
+                        for ((lineIdx, text) in lines.withIndex()) {
+                            if (regex.containsMatchIn(text)) {
+                                matchedFiles.add(rel)
+                                groupedHits
+                                    .getOrPut(rel) { mutableListOf() }
+                                    .add((lineIdx + 1) to text.trim().take(240))
+                                totalMatches++
+                                if (totalMatches >= maxTotal) break
+                            }
                         }
                     }
                 }
-                if (hits.isEmpty()) return ToolExecutionResult("No matches found for '$patternRaw'.")
-                val body = if (namesOnly) matchedFiles.joinToString("\n") else hits.joinToString("\n")
-                return ToolExecutionResult(body.truncateWithNotice(36_000))
+                if (totalMatches == 0) return ToolExecutionResult("No matches found for '$patternRaw'.")
+                if (namesOnly) {
+                    return ToolExecutionResult(matchedFiles.joinToString("\n").truncateWithNotice(GREP_MAX_BYTES))
+                }
+                val output = buildString {
+                    append("Found ").append(totalMatches).append(" match")
+                    if (totalMatches != 1) append("es")
+                    append(" across ").append(groupedHits.size).append(" file")
+                    if (groupedHits.size != 1) append('s')
+                    if (totalMatches >= maxTotal) append(" (hit limit $maxTotal; narrow search)")
+                    append(":\n\n")
+                    var currentBytes = length
+                    var byteTruncated = false
+                    for ((fileRel, entries) in groupedHits) {
+                        val header = "$fileRel:\n"
+                        if (currentBytes + header.length > GREP_MAX_BYTES) {
+                            byteTruncated = true
+                            break
+                        }
+                        append(header)
+                        currentBytes += header.length
+                        for ((lineNo, preview) in entries) {
+                            val lineStr = "  Line $lineNo: $preview\n"
+                            if (currentBytes + lineStr.length > GREP_MAX_BYTES) {
+                                byteTruncated = true
+                                break
+                            }
+                            append(lineStr)
+                            currentBytes += lineStr.length
+                        }
+                        if (byteTruncated) break
+                        append('\n')
+                        currentBytes += 1
+                    }
+                    if (byteTruncated) {
+                        append("[Output truncated at 50 KiB limit; narrow `dir_path` or `include` pattern]")
+                    }
+                }
+                return ToolExecutionResult(output.trimEnd())
             }
         }
     }

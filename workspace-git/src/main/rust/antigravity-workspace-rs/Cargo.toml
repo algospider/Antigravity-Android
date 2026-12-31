@@ -1,0 +1,38 @@
+[package]
+name = "antigravity-workspace-rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native Rust workspace engine for Botix: tree-sitter Bash AST safety, 4-pass patch/diff engine, Starlark execution rules, and parallel ignore/nucleo/ripgrep search."
+
+[lib]
+name = "antigravity_workspace_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+caseless = "0.2.2"
+dom_query = "0.30"
+dom_smoothie = "0.20"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+htmd = "0.8"
+ignore = "0.4.30"
+jni = "0.21.1"
+multimap = "0.10.0"
+nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "4253de9faabb4e5c6d81d946a5e35a90f87347ee" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+shlex = "1.3.0"
+similar = "2.7.0"
+tree-sitter = "0.25.10"
+tree-sitter-bash = "0.25"
+unicode-normalization = "0.1.25"
+url = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"

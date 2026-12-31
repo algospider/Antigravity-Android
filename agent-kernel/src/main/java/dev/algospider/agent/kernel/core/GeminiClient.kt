@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
 package dev.algospider.agent.kernel.core
 
 import dev.algospider.agent.kernel.agents.AgentRegistry
@@ -5,12 +7,15 @@ import dev.algospider.agent.kernel.confirmation.BusMessage
 import dev.algospider.agent.kernel.confirmation.ConfirmationUiDetails
 import dev.algospider.agent.kernel.context.ChatCompressionService
 import dev.algospider.agent.kernel.context.ContextArchive
+import dev.algospider.agent.kernel.context.HistoryHardening
 import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.context.HistoryTrim
 import dev.algospider.agent.kernel.context.HistoryTurn
 import dev.algospider.agent.kernel.context.MemoryContextManager
 import dev.algospider.agent.kernel.context.ToolOutputMaskingService
 import dev.algospider.agent.kernel.context.TurnRole
+import dev.algospider.agent.kernel.fs.TurnDiffSummary
+import dev.algospider.agent.kernel.fs.TurnDiffTracker
 import dev.algospider.agent.kernel.policy.PolicyEngine
 import dev.algospider.agent.kernel.policy.TurnOrigin
 import dev.algospider.agent.kernel.prompts.PromptProvider
@@ -18,6 +23,7 @@ import dev.algospider.agent.kernel.scheduler.PendingToolCall
 import dev.algospider.agent.kernel.scheduler.Scheduler
 import dev.algospider.agent.kernel.scheduler.SchedulerEvent
 import dev.algospider.agent.kernel.services.ChatRecordingService
+import dev.algospider.agent.kernel.services.GoalReviewer
 import dev.algospider.agent.kernel.services.HookDecision
 import dev.algospider.agent.kernel.services.HookSystem
 import dev.algospider.agent.kernel.services.InjectionService
@@ -25,13 +31,19 @@ import dev.algospider.agent.kernel.services.LoopDetectionService
 import dev.algospider.agent.kernel.services.ModelRouterService
 import dev.algospider.agent.kernel.services.NextSpeakerChecker
 import dev.algospider.agent.kernel.services.RecordedSessionMetadata
+import dev.algospider.agent.kernel.services.RoutedTarget
 import dev.algospider.agent.kernel.services.TopicState
+import dev.algospider.agent.kernel.tools.ModelToolPolicy
 import dev.algospider.agent.kernel.tools.ToolExecutionContext
 import dev.algospider.agent.kernel.tools.ToolRegistry
 import dev.algospider.agent.llm.core.BaseLlmClient
+import dev.algospider.agent.llm.core.MessageRole
 import dev.algospider.agent.llm.core.ReasoningLevel
 import dev.algospider.agent.llm.core.TokenLimits
 import dev.algospider.agent.llm.core.TokenUsage
+import dev.algospider.agent.llm.core.merge
+import dev.algospider.agent.llm.models.UIMessage
+import dev.algospider.agent.llm.models.UIMessagePart
 import dev.algospider.agent.workspace.WorkspaceDiscovery
 import java.io.File
 import java.time.ZonedDateTime
@@ -70,11 +82,12 @@ sealed interface ClientTurnEvent {
         val turnsExecuted: Int,
         val verifiedFilesChanged: List<String>,
         val modelId: String,
+        val turnDiff: TurnDiffSummary? = null,
     ) : ClientTurnEvent
 }
 
 /**
- * Port of gemini-cli `GeminiClient`: orchestrates complete multi-step agent turns with:
+ * Orchestrates complete multi-step agent turns with:
  * - Streaming `GeminiChat` + `Turn` + retry/nudge recovery
  * - Parallel/sequential `Scheduler` + `PolicyEngine` + `MessageBus`
  * - `LoopDetectionService` 3-layer guard + iterative recovery
@@ -95,18 +108,25 @@ class GeminiClient(
     private val recordingService: ChatRecordingService,
     private val loopDetector: LoopDetectionService,
     private val nextSpeakerChecker: NextSpeakerChecker,
+    private val goalReviewer: GoalReviewer = GoalReviewer(baseLlmClient),
     private val injectionService: InjectionService,
     private val topicState: TopicState,
     private val agentRegistry: AgentRegistry,
     private val hookSystem: HookSystem = HookSystem(),
     private val maxSessionTurns: Int = 36,
-    private val autoCompressThresholdRatio: Float = 0.55f,
+    private val autoCompressThresholdRatio: Float = 0.82f,
     private val enableNextSpeakerCheck: Boolean = true,
     private val enableLoopDetection: Boolean = true,
     private val enableVerificationGate: Boolean = true,
+    private val missionIdForMetadata: String = "",
+    initialUsage: TokenUsage = TokenUsage(),
 ) {
     private var approvedPlanPath: String? = null
-    private var totalUsage = TokenUsage()
+    private var totalUsage = initialUsage
+
+    fun snapshotTotalUsage(): TokenUsage = totalUsage
+
+    fun snapshotApprovedPlanPath(): String? = approvedPlanPath
 
     fun updateApprovedPlanPath(path: String?) {
         approvedPlanPath = path
@@ -114,7 +134,7 @@ class GeminiClient(
         val modelId = modelRouter.selectActiveTarget(mode).model.modelId
         recordingService.recordMetadata(
             RecordedSessionMetadata(
-                missionId = "",
+                missionId = missionIdForMetadata,
                 modelId = modelId,
                 topicTitle = topicState.currentTitle,
                 approvedPlanPath = approvedPlanPath,
@@ -133,13 +153,15 @@ class GeminiClient(
         val beforeTokens = ChatCompressionService.estimateTurnsTokens(masked.turns)
         hookSystem.firePreCompress(beforeTokens)
 
-        val target = modelRouter.selectActiveTarget(policyEngine.approvalMode)
+        val target = modelRouter.selectSummarizerTarget(policyEngine.approvalMode)
+        val updateCheckpoint = compressionService.findPreviousSnapshot(masked.turns) != null
         val res =
             compressionService.compressHistory(
                 turns = masked.turns,
                 providerSetting = target.providerSetting,
                 model = target.model,
-                compressionSystemPrompt = PromptProvider.getCompressionPrompt(approvedPlanPath),
+                compressionSystemPrompt =
+                    PromptProvider.getCompressionPrompt(approvedPlanPath, update = updateCheckpoint),
                 approvedPlanPath = approvedPlanPath,
                 archiveBeforeCompress = { dropped -> contextArchive.appendTurns(dropped) },
                 force = force,
@@ -159,13 +181,16 @@ class GeminiClient(
         mediaParts: List<HistoryPart.InlineMedia> = emptyList(),
         activeTodosSummary: String = "",
         resumedInterruptionNotice: String = "",
+        developerContextBlock: String = "",
         reasoningLevel: ReasoningLevel = ReasoningLevel.MEDIUM,
         enableTopicNarration: Boolean = true,
         excludedTools: Set<String> = emptySet(),
         customSystemPromptOverride: String? = null,
+        enableAutonomousGoalReview: Boolean = false,
         toolContext: ToolExecutionContext,
     ): Flow<ClientTurnEvent> = channelFlow {
         loopDetector.resetForNewUserTurn()
+        goalReviewer.reset()
         val scheduler = Scheduler(toolRegistry = toolRegistry, hookSystem = hookSystem)
         val busCollectorJob =
             launch(start = CoroutineStart.UNDISPATCHED) {
@@ -199,7 +224,9 @@ class GeminiClient(
             val mode = policyEngine.approvalMode
             agentRegistry.refresh(mode)
 
-            // Refresh static prompt prefix when turn begins; volatile metadata rides in user turn envelope.
+            // Refresh static prompt prefix once at turn start; preserve prompt cache invariance across steps unless
+            // mode, active model, or mid-turn dynamic browser tool activation changes.
+            chat.promptCacheKey = missionIdForMetadata.takeIf { it.isNotBlank() }
             chat.reasoningLevel = reasoningLevel
             val target = modelRouter.selectActiveTarget(mode)
             val promptConfig =
@@ -216,29 +243,26 @@ class GeminiClient(
                         },
                     workspacePath = workspaceRoot.absolutePath,
                     isGitRepo = File(workspaceRoot, ".git").exists(),
+                    modelId = target.model.modelId,
                     systemPromptOverride = customSystemPromptOverride,
                 )
-            chat.systemInstruction = PromptProvider.getCoreSystemPrompt(promptConfig)
+            var cachedPromptMode = mode
+            var cachedPromptModelId = target.model.modelId
+            var browserInteractiveUnlocked = SECONDARY_BROWSER_TOOLS.any { it !in excludedTools }
+            val buildEffectiveExcludedTools = { modelId: String ->
+                val dynamicUnlock = if (browserInteractiveUnlocked) emptySet() else SECONDARY_BROWSER_TOOLS
+                (excludedTools - if (browserInteractiveUnlocked) SECONDARY_BROWSER_TOOLS else emptySet()) +
+                    dynamicUnlock +
+                    ModelToolPolicy.surfaceFor(modelId).hidden
+            }
             chat.tools =
                 toolRegistry.toProviderTools(
                     approvalMode = mode,
                     includeSubagentTool = true,
-                    excludedTools = excludedTools,
+                    excludedTools = buildEffectiveExcludedTools(target.model.modelId),
                 )
-
-            val initialRepoMap =
-                if (
-                    chat.getHistory(curated = false).isEmpty() &&
-                        toolContext.messageBus.turnOrigin == TurnOrigin.USER &&
-                        toolContext.repoMapService != null
-                ) {
-                    toolContext.repoMapService
-                        .generateRepoMap(maxChars = 1400)
-                        .takeIf { it.startsWith("# Repository Map") }
-                        .orEmpty()
-                } else {
-                    ""
-                }
+            val resolvedConfig = promptConfig.copy(availableTools = chat.tools.map { it.name }.toSet())
+            chat.systemInstruction = PromptProvider.getCoreSystemPrompt(resolvedConfig)
 
             val nowIso = ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
             val userEnvelope =
@@ -249,13 +273,19 @@ class GeminiClient(
                     activeTodosSummary = activeTodosSummary,
                     attachmentsSummary = attachmentsSummary,
                     resumedInterruptionNotice = resumedInterruptionNotice,
-                    repoMapSummary = initialRepoMap,
+                    developerContextBlock = developerContextBlock,
                 )
 
+            val initialInjection = injectionService.drainAndFormatForModel()
             var nextInputTurn: HistoryTurn? =
                 HistoryTurn(
                     role = TurnRole.USER,
-                    parts = listOf(HistoryPart.Text(userEnvelope)) + mediaParts,
+                    parts =
+                        buildList {
+                            add(HistoryPart.Text(userEnvelope))
+                            if (!initialInjection.isNullOrBlank()) add(HistoryPart.Text(initialInjection))
+                            addAll(mediaParts)
+                        },
                     isUserTurnBoundary = true,
                     topicTitle = topicState.currentTitle.takeIf { it.isNotBlank() },
                 )
@@ -266,13 +296,22 @@ class GeminiClient(
             val accumulatedFinalText = StringBuilder()
             val unverifiedModifiedPaths = LinkedHashSet<String>()
             var verificationNudgeSent = false
+            var hadProgressThisRound = false
+            var hadToolActivityInTurn = false
+            var hasToolActivitySinceLastNarrative = false
+            var exitedOnFinalAssistantReply = false
+            var lastAutoCompressStep = -10
+            var lastCompressedTokenMark = 0
+            val recentToolTrail = mutableListOf<String>()
             val liveTodosRef = java.util.concurrent.atomic.AtomicReference(activeTodosSummary)
+            val turnDiffTracker = toolContext.turnDiffTracker ?: TurnDiffTracker(workspaceRoot)
             val liveToolContext =
                 toolContext.copy(
                     onTodosChanged = { items ->
                         liveTodosRef.set(items.joinToString("\n") { "- [${it.state.name.lowercase()}] ${it.title}" })
                         toolContext.onTodosChanged(items)
-                    }
+                    },
+                    turnDiffTracker = turnDiffTracker,
                 )
 
             while (stepCount < maxSessionTurns) {
@@ -280,25 +319,68 @@ class GeminiClient(
                 val activeMode = policyEngine.approvalMode
                 val currentTarget = modelRouter.selectActiveTarget(activeMode)
 
-                // Rebuild system prompt & tool list dynamically if mode transitioned mid-run (e.g. exit_plan_mode).
-                chat.systemInstruction =
-                    PromptProvider.getCoreSystemPrompt(promptConfig.copy(approvalMode = activeMode))
-                chat.tools =
-                    toolRegistry.toProviderTools(activeMode, includeSubagentTool = true, excludedTools = excludedTools)
+                // Rebuild system prompt or tool declarations ONLY when approval mode, active model, or dynamic browser
+                // unlock actually changed, preserving prompt prefix KV cache hits across tool steps.
+                val browserUnlockedNow = browserInteractiveUnlocked
+                if (activeMode != cachedPromptMode || currentTarget.model.modelId != cachedPromptModelId) {
+                    cachedPromptMode = activeMode
+                    cachedPromptModelId = currentTarget.model.modelId
+                    chat.tools =
+                        toolRegistry.toProviderTools(
+                            activeMode,
+                            includeSubagentTool = true,
+                            excludedTools = buildEffectiveExcludedTools(currentTarget.model.modelId),
+                        )
+                    chat.systemInstruction =
+                        PromptProvider.getCoreSystemPrompt(
+                            promptConfig.copy(
+                                approvalMode = activeMode,
+                                modelId = currentTarget.model.modelId,
+                                availableTools = chat.tools.map { it.name }.toSet(),
+                            )
+                        )
+                } else if (
+                    browserUnlockedNow &&
+                        chat.tools.none { it.name == "browser_inspect" } &&
+                        "browser_open" !in excludedTools
+                ) {
+                    chat.tools =
+                        toolRegistry.toProviderTools(
+                            activeMode,
+                            includeSubagentTool = true,
+                            excludedTools = buildEffectiveExcludedTools(currentTarget.model.modelId),
+                        )
+                    chat.systemInstruction =
+                        PromptProvider.getCoreSystemPrompt(
+                            promptConfig.copy(
+                                approvalMode = activeMode,
+                                modelId = currentTarget.model.modelId,
+                                availableTools = chat.tools.map { it.name }.toSet(),
+                            )
+                        )
+                }
 
-                // Context management pass: mask huge old tool outputs, and auto-compress if nearing budget.
+                // Context management pass: mask huge old tool outputs, and auto-compress if nearing budget (with
+                // cooldown so low-yield compactions cannot loop every turn).
                 val masked = maskingService.maskIfNeeded(chat.getHistory(curated = false), currentTarget.model.modelId)
                 if (masked.maskedCount > 0) {
                     chat.replaceHistory(masked.turns, recordCompaction = false)
                 }
+                val currentHistoryForCompress = chat.getHistory(curated = false)
+                val estBeforeCompress = ChatCompressionService.estimateTurnsTokens(currentHistoryForCompress)
+                val canAttemptAutoCompress =
+                    (stepCount - lastAutoCompressStep >= 3) || (estBeforeCompress >= lastCompressedTokenMark + 16_000)
                 if (
-                    compressionService.shouldCompress(
-                        chat.getHistory(curated = false),
-                        currentTarget.model.modelId,
-                        autoCompressThresholdRatio,
-                    )
+                    canAttemptAutoCompress &&
+                        compressionService.shouldCompress(
+                            currentHistoryForCompress,
+                            currentTarget.model.modelId,
+                            autoCompressThresholdRatio,
+                        )
                 ) {
+                    lastAutoCompressStep = stepCount
                     val comp = compressHistoryNow(force = false)
+                    lastCompressedTokenMark = comp.newTokenCount
                     if (comp.status == ChatCompressionService.CompressionStatus.COMPRESSED) {
                         send(
                             ClientTurnEvent.ContextCompressed(
@@ -314,7 +396,10 @@ class GeminiClient(
                 var finishedText = ""
                 var finishedReason: String? = null
                 var invalidStreamMsg: String? = null
+                var overflowCompressedThisStep = false
                 val promptId = "${toolContext.missionId}_$stepCount"
+                val baseUsageBeforeStep = totalUsage
+                var stepUsageSnapshot: TokenUsage? = null
 
                 chat
                     .sendMessageStream(
@@ -368,27 +453,31 @@ class GeminiClient(
                             is GeminiEvent.Thought -> send(ClientTurnEvent.ThoughtDelta(event.subject, event.text))
                             is GeminiEvent.ToolCallRequest -> pendingCalls.addAll(event.calls)
                             is GeminiEvent.UsageUpdate -> {
-                                totalUsage =
-                                    TokenUsage(
-                                        promptTokens = totalUsage.promptTokens + event.usage.promptTokens,
-                                        completionTokens = totalUsage.completionTokens + event.usage.completionTokens,
-                                        cachedTokens = totalUsage.cachedTokens + event.usage.cachedTokens,
-                                        totalTokens = totalUsage.totalTokens + event.usage.totalTokens,
-                                    )
+                                stepUsageSnapshot = stepUsageSnapshot.merge(event.usage)
+                                totalUsage = baseUsageBeforeStep + stepUsageSnapshot
                                 val ctxTokens = chat.estimateContextTokens()
                                 val limit = TokenLimits.tokenLimit(currentTarget.model.modelId)
                                 send(ClientTurnEvent.UsageUpdated(totalUsage, ctxTokens, limit))
                             }
                             is GeminiEvent.ContextWindowWillOverflow -> {
-                                val forced = compressHistoryNow(force = true)
-                                if (forced.status == ChatCompressionService.CompressionStatus.COMPRESSED) {
-                                    send(
-                                        ClientTurnEvent.ContextCompressed(
-                                            forced.originalTokenCount,
-                                            forced.newTokenCount,
-                                            contextArchive.readAll().size,
+                                if (!overflowCompressedThisStep) {
+                                    overflowCompressedThisStep = true
+                                    val forced = compressHistoryNow(force = true)
+                                    if (
+                                        forced.status == ChatCompressionService.CompressionStatus.COMPRESSED &&
+                                            (forced.originalTokenCount - forced.newTokenCount >= 4_000 ||
+                                                forced.newTokenCount <= (forced.originalTokenCount * 0.90).toInt())
+                                    ) {
+                                        lastAutoCompressStep = stepCount
+                                        lastCompressedTokenMark = forced.newTokenCount
+                                        send(
+                                            ClientTurnEvent.ContextCompressed(
+                                                forced.originalTokenCount,
+                                                forced.newTokenCount,
+                                                contextArchive.readAll().size,
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                             is GeminiEvent.Retry ->
@@ -415,6 +504,7 @@ class GeminiClient(
                     if (finishedText.isNotBlank()) {
                         if (accumulatedFinalText.isNotEmpty()) accumulatedFinalText.append("\n\n")
                         accumulatedFinalText.append(finishedText)
+                        hasToolActivitySinceLastNarrative = false
                     }
 
                     // Check injected steering first before deciding to exit!
@@ -429,7 +519,7 @@ class GeminiClient(
                         continue
                     }
 
-                    // Auto-continue on MAX_TOKENS / length truncation (gemini-cli & opencode OutputLimit).
+                    // Auto-continue on MAX_TOKENS / length truncation.
                     val truncatedByLength =
                         finishedReason.equals("MAX_TOKENS", ignoreCase = true) ||
                             finishedReason.equals("length", ignoreCase = true)
@@ -523,13 +613,72 @@ class GeminiClient(
                         }
                     }
 
+                    if (
+                        enableAutonomousGoalReview &&
+                            hadToolActivityInTurn &&
+                            stepCount < maxSessionTurns - 1 &&
+                            toolContext.messageBus.turnOrigin == TurnOrigin.USER &&
+                            invalidStreamMsg == null
+                    ) {
+                        val reviewDecision =
+                            goalReviewer.evaluateCompletion(
+                                objective = rawUserPrompt,
+                                turns = chat.getHistory(curated = false),
+                                activeTodosSummary = liveTodosRef.get(),
+                                hadProgressThisRound = hadProgressThisRound,
+                                providerSetting = currentTarget.providerSetting,
+                                model = currentTarget.model,
+                            )
+                        hadProgressThisRound = false
+                        if (reviewDecision != null) {
+                            when {
+                                reviewDecision.shouldContinue -> {
+                                    val nextHint =
+                                        reviewDecision.verdict.nextStep.ifBlank {
+                                            reviewDecision.verdict.reason.ifBlank {
+                                                "Complete remaining unverified parts of the objective."
+                                            }
+                                        }
+                                    send(
+                                        ClientTurnEvent.NextSpeakerContinue(
+                                            "Goal reviewer (${reviewDecision.roundNumber}): ${reviewDecision.verdict.reason}"
+                                        )
+                                    )
+                                    nextInputTurn =
+                                        HistoryTurn(
+                                            role = TurnRole.USER,
+                                            parts =
+                                                listOf(
+                                                    HistoryPart.Text(
+                                                        "Autonomous goal review found unfinished or unverified work: ${reviewDecision.verdict.reason}\nNext required step: $nextHint"
+                                                    )
+                                                ),
+                                        )
+                                    continue
+                                }
+                                reviewDecision.verdict.kind == GoalReviewer.VerdictKind.BLOCKED -> {
+                                    val blockReason = reviewDecision.verdict.reason
+                                    if (blockReason.isNotBlank() && !accumulatedFinalText.contains(blockReason)) {
+                                        if (accumulatedFinalText.isNotEmpty()) accumulatedFinalText.append("\n\n")
+                                        accumulatedFinalText.append("Reviewer notice: ").append(blockReason)
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+
                     if (invalidStreamMsg != null && accumulatedFinalText.isEmpty()) {
                         accumulatedFinalText.append(invalidStreamMsg)
                     }
+                    exitedOnFinalAssistantReply = true
                     break
                 }
 
                 // Execute all requested tool calls through Scheduler (parallel reads + sequential mutations).
+                hadToolActivityInTurn = true
+                hasToolActivitySinceLastNarrative = true
+                exitedOnFinalAssistantReply = false
                 val outcomes =
                     scheduler.scheduleAll(pendingCalls, liveToolContext, untrustedTainted) { schedEvent ->
                         when (schedEvent) {
@@ -538,11 +687,36 @@ class GeminiClient(
                         }
                     }
 
-                // Propagate untrusted context taint and update post-edit verification tracker.
+                // Record concise grounded tool outcomes for final wrap-up synthesis if step budget runs out.
+                for (outcome in outcomes) {
+                    val tag = if (outcome.result.isError) "ERR" else "OK"
+                    val summaryLine =
+                        outcome.result.displayMarkdown
+                            .lineSequence()
+                            .firstOrNull { it.isNotBlank() }
+                            .orEmpty()
+                            .ifBlank { outcome.displayTitle }
+                            .take(140)
+                    recentToolTrail.add("[$tag] ${outcome.toolName}: $summaryLine")
+                    if (recentToolTrail.size > 24) recentToolTrail.removeAt(0)
+                }
+
+                // Propagate untrusted context taint, browser unlock, and post-edit verification tracker.
+                if (outcomes.any { it.toolName == "browser_open" && !it.result.isError }) {
+                    browserInteractiveUnlocked = true
+                }
                 if (outcomes.any { it.result.llmContent.contains("<untrusted_context") }) {
                     untrustedTainted = true
                 }
                 for (outcome in outcomes) {
+                    if (!outcome.result.isError) {
+                        if (
+                            outcome.result.modifiedFiles.isNotEmpty() ||
+                                isVerificationOutcome(outcome.toolName, outcome.argsJson)
+                        ) {
+                            hadProgressThisRound = true
+                        }
+                    }
                     if (!outcome.result.isError && isVerificationOutcome(outcome.toolName, outcome.argsJson)) {
                         unverifiedModifiedPaths.clear()
                     }
@@ -562,6 +736,7 @@ class GeminiClient(
                                 canonicalArgsJson = outcome.argsJson,
                                 isError = outcome.result.isError,
                                 errorSnippet = outcome.result.llmContent,
+                                outputSnippet = outcome.result.llmContent,
                             )
                         if (loop.detected) {
                             if (loop.recoverable) {
@@ -636,7 +811,36 @@ class GeminiClient(
 
             val afterSnapshot = WorkspaceDiscovery.snapshotWorkspace(workspaceRoot)
             val diffFiles = WorkspaceDiscovery.diffSnapshots(beforeSnapshot, afterSnapshot).map { it.relativePath }
-            val finalOutput = accumulatedFinalText.toString().ifBlank { "Completed requested workflow." }
+            val hitStepLimit = stepCount >= maxSessionTurns && !exitedOnFinalAssistantReply
+            val needsFinalWrapUp =
+                (hadToolActivityInTurn || accumulatedFinalText.isBlank()) &&
+                    (accumulatedFinalText.isBlank() || hasToolActivitySinceLastNarrative || hitStepLimit)
+            val finalOutput =
+                if (needsFinalWrapUp) {
+                    val wrapUpSummary =
+                        synthesizeFinalWrapUpSummary(
+                            userObjective = rawUserPrompt,
+                            history = chat.getHistory(curated = false),
+                            modelTarget = modelRouter.selectActiveTarget(policyEngine.approvalMode),
+                            diffFiles = diffFiles,
+                            recentToolTrail = recentToolTrail,
+                            activeTodos = liveTodosRef.get(),
+                            stepsExecuted = stepCount,
+                            maxSteps = maxSessionTurns,
+                            hitStepLimit = hitStepLimit,
+                        )
+                    if (wrapUpSummary.isNotBlank()) {
+                        chat.appendTurn(
+                            HistoryTurn(role = TurnRole.MODEL, parts = listOf(HistoryPart.Text(wrapUpSummary)))
+                        )
+                        send(ClientTurnEvent.ContentDelta(wrapUpSummary))
+                        wrapUpSummary
+                    } else {
+                        accumulatedFinalText.toString()
+                    }
+                } else {
+                    accumulatedFinalText.toString()
+                }
             hookSystem.fireAfterAgent(finalOutput)
             recordingService.recordMetadata(
                 RecordedSessionMetadata(
@@ -653,6 +857,7 @@ class GeminiClient(
                     turnsExecuted = stepCount,
                     verifiedFilesChanged = diffFiles,
                     modelId = target.model.modelId,
+                    turnDiff = turnDiffTracker.buildSummary(),
                 )
             )
         } catch (loopAbort: LoopDetectedAbort) {
@@ -670,12 +875,140 @@ class GeminiClient(
         }
     }
 
+    private suspend fun synthesizeFinalWrapUpSummary(
+        userObjective: String,
+        history: List<HistoryTurn>,
+        modelTarget: RoutedTarget,
+        diffFiles: List<String>,
+        recentToolTrail: List<String>,
+        activeTodos: String,
+        stepsExecuted: Int,
+        maxSteps: Int,
+        hitStepLimit: Boolean,
+    ): String {
+        val diffBlock =
+            if (diffFiles.isEmpty()) "None recorded." else diffFiles.take(18).joinToString("\n") { "- `$it`" }
+        val trailBlock =
+            if (recentToolTrail.isEmpty()) "No recent tool outputs recorded."
+            else recentToolTrail.takeLast(16).joinToString("\n")
+        val todosBlock = activeTodos.ifBlank { "No checklist active." }
+        val statusNote =
+            if (hitStepLimit) "The turn reached the step budget ($stepsExecuted/$maxSteps steps)."
+            else "Tool execution finished without a concluding user summary."
+
+        val wrapUpPrompt =
+            """
+            $statusNote
+            Do NOT call any tools. Write a concise, accurate final summary for the user based strictly on observed conversation history and tool outputs above.
+            Include:
+            1. What was completed and verified (cite exact files, commands, or test/browser results actually observed).
+            2. Modified files (if any):
+            $diffBlock
+            3. Recent tool outcomes:
+            $trailBlock
+            4. Checklist status:
+            $todosBlock
+            5. Remaining work or next concrete step if the objective is incomplete.
+
+            User request: ${userObjective.take(600)}
+            """
+                .trimIndent()
+
+        val recentMessages = HistoryHardening.toPlainTextMessages(history.takeLast(14))
+        val summarySystem =
+            UIMessage(
+                role = MessageRole.SYSTEM,
+                parts =
+                    listOf(
+                        UIMessagePart.Text(
+                            "You are a concise engineering summarizer. Summarize strictly verified outcomes, file paths, and command results from the session without using any emojis, filler, or speculation."
+                        )
+                    ),
+            )
+        val requestMessages =
+            listOf(summarySystem) +
+                recentMessages +
+                UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(wrapUpPrompt)))
+
+        val llmSummary =
+            runCatching {
+                    val reply =
+                        baseLlmClient.generateTextWithRetry(
+                            providerSetting = modelTarget.providerSetting,
+                            model = modelTarget.model,
+                            messages = requestMessages,
+                            temperature = null,
+                            topP = null,
+                            maxTokens = 4_096,
+                            maxAttempts = 2,
+                        )
+                    val rawText =
+                        reply.choices
+                            .firstOrNull()
+                            ?.message
+                            ?.parts
+                            ?.filterIsInstance<UIMessagePart.Text>()
+                            ?.joinToString("\n") { it.text }
+                            .orEmpty()
+                    Turn.sanitizeModelControlArtifacts(rawText).trim()
+                }
+                .getOrNull()
+                ?.takeIf { it.length >= 24 }
+
+        if (!llmSummary.isNullOrBlank()) {
+            return llmSummary
+        }
+        return buildDeterministicFallbackSummary(
+            diffFiles = diffFiles,
+            recentToolTrail = recentToolTrail,
+            activeTodos = activeTodos,
+            stepsExecuted = stepsExecuted,
+            maxSteps = maxSteps,
+            hitStepLimit = hitStepLimit,
+        )
+    }
+
+    private fun buildDeterministicFallbackSummary(
+        diffFiles: List<String>,
+        recentToolTrail: List<String>,
+        activeTodos: String,
+        stepsExecuted: Int,
+        maxSteps: Int,
+        hitStepLimit: Boolean,
+    ): String = buildString {
+        if (hitStepLimit) {
+            append("## Partial Progress Summary ($stepsExecuted/$maxSteps steps)\n\n")
+        } else {
+            append("## Session Summary\n\n")
+        }
+        if (diffFiles.isNotEmpty()) {
+            append("### Files Changed (${diffFiles.size})\n")
+            diffFiles.take(15).forEach { append("- `").append(it).append("`\n") }
+            if (diffFiles.size > 15) append("- ...and ").append(diffFiles.size - 15).append(" more\n")
+            append('\n')
+        }
+        if (recentToolTrail.isNotEmpty()) {
+            append("### Recent Tool Activity\n")
+            recentToolTrail.takeLast(8).forEach { append("- ").append(it).append('\n') }
+            append('\n')
+        }
+        if (activeTodos.isNotBlank()) {
+            append("### Checklist Status\n").append(activeTodos).append("\n\n")
+        }
+        if (hitStepLimit) {
+            append("Send **continue** if you want me to pick up the remaining work in the next turn.")
+        }
+    }
+
     private fun isVerificationOutcome(toolName: String, argsJson: String): Boolean =
         when (toolName) {
             "run_shell_command",
             "run_diagnostics",
             "browser_inspect",
             "browser_console_logs",
+            "browser_network_logs",
+            "browser_screenshot",
+            "browser_wait",
             "browser_eval" -> true
             "delegate_to_agent",
             "dispatch_parallel_agents" ->
@@ -704,6 +1037,19 @@ class GeminiClient(
     private class LoopDetectedAbort(message: String, val recoverable: Boolean) : RuntimeException(message)
 
     companion object {
+        private val SECONDARY_BROWSER_TOOLS =
+            setOf(
+                "browser_inspect",
+                "browser_read_article",
+                "browser_click",
+                "browser_type",
+                "browser_eval",
+                "browser_console_logs",
+                "browser_screenshot",
+                "browser_wait",
+                "browser_network_logs",
+            )
+
         private val VERIFIABLE_EXTENSIONS =
             setOf(
                 "kt",

@@ -4,19 +4,16 @@ package dev.algospider.agent.ui.setup
 
 import android.Manifest
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -59,7 +56,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,16 +69,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.net.toUri
 import dev.algospider.agent.StudioCoordinator
 import dev.algospider.agent.StudioDestination
 import dev.algospider.agent.config.AndroidOemFamily
@@ -95,7 +90,9 @@ import dev.algospider.agent.config.ProviderPreset
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.terminal.runtime.LinuxToolchainPreset
 import dev.algospider.agent.terminal.runtime.SandboxStatus
+import dev.algospider.agent.ui.components.ProviderConfigForm
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
+import dev.algospider.agent.ui.theme.rememberWindowWidthDp
 
 enum class SetupGuideStep(val index: Int, val chipLabel: String, val heading: String) {
     WELCOME(0, "1. Device", "Device Readiness & Overview"),
@@ -115,7 +112,7 @@ fun SetupGuideSheet(
 ) {
     val colors = LocalAntigravityColors.current
     val context = LocalContext.current
-    val isDesktopLayout = LocalConfiguration.current.screenWidthDp >= 720
+    val isDesktopLayout = rememberWindowWidthDp() >= 720.dp
 
     val config by coordinator.config.collectAsState()
     val permissions by coordinator.permissions.collectAsState()
@@ -282,7 +279,7 @@ fun SetupGuideSheet(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                         )
                     }
-                    IconButton(onClick = finishAndClose, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = finishAndClose, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Outlined.Close, contentDescription = "Close Guide", tint = colors.foreground)
                     }
                 }
@@ -293,7 +290,7 @@ fun SetupGuideSheet(
                         Modifier.fillMaxWidth()
                             .background(colors.sidebar)
                             .horizontalScroll(stepTabScrollState)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SetupGuideStep.entries.forEach { step ->
@@ -308,13 +305,13 @@ fun SetupGuideSheet(
                                 SetupGuideStep.HOW_TO_USE -> true
                             }
                         Surface(
-                            modifier = Modifier.clickable { currentStep = step },
+                            onClick = { currentStep = step },
                             shape = RoundedCornerShape(8.dp),
                             color = if (selected) colors.secondary else colors.card,
                             border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -406,7 +403,7 @@ fun SetupGuideSheet(
                                 needsCredentials = config.activeNeedsCredentials(),
                                 modelFetchStatus = modelFetchStatus,
                                 onOpenUrl = { url ->
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
                                 },
                                 onOpenFullSettings = {
                                     finishAndClose()
@@ -536,7 +533,7 @@ private fun WelcomeStepContent(
             )
             Text(
                 text =
-                    "Antigravity Studio combines an AI coding partner, a real Git code editor, a built-in web browser, and a full Ubuntu 24.04 Linux terminal (no root required). Follow these quick steps once so every feature works smoothly on ${profile.manufacturer} ${profile.model}.",
+                    "Botix combines an AI coding partner, a real Git code editor, a built-in web browser, and a full Ubuntu 24.04 Linux terminal (no root required). Follow these quick steps once so every feature works smoothly on ${profile.manufacturer} ${profile.model}.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.secondaryForeground,
             )
@@ -556,10 +553,10 @@ private fun WelcomeStepContent(
         )
         SetupChecklistCard(
             icon = Icons.Outlined.Key,
-            title = "AI Provider & Model Key",
-            subtitle = "Connect Gemini, NVIDIA NIM, Groq, OpenRouter, Claude, OpenAI, or local Ollama",
+            title = "AI Provider & Free Keyless Models",
+            subtitle = "Instant free Kilo Gateway (no key) or Gemini, NVIDIA, Groq, SambaNova, Z.AI",
             ready = aiReady,
-            actionText = if (aiReady) "Configured" else "Add Key",
+            actionText = if (aiReady) "Configured" else "Choose",
             onClick = { onJumpStep(SetupGuideStep.AI_MODEL) },
         )
         SetupChecklistCard(
@@ -851,42 +848,6 @@ private fun AiProviderStepContent(
     }
     val preset = selectedGuide.preset
 
-    var apiKey by
-        remember(preset) {
-            val existing = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
-            val key =
-                when (existing) {
-                    is ProviderSetting.Google -> existing.apiKey
-                    is ProviderSetting.Claude -> existing.apiKey
-                    is ProviderSetting.OpenAI -> existing.apiKey
-                    else -> ""
-                }
-            mutableStateOf(key)
-        }
-    var baseUrl by
-        remember(preset) {
-            val existing = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
-            val url =
-                when (existing) {
-                    is ProviderSetting.Google -> existing.baseUrl
-                    is ProviderSetting.Claude -> existing.baseUrl
-                    is ProviderSetting.OpenAI -> existing.baseUrl
-                    else -> preset.defaultBaseUrl
-                }
-            mutableStateOf(url)
-        }
-    var modelId by
-        remember(preset, activeProviderId, activeModelId) {
-            val existing = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
-            val chosen =
-                if (existing != null && existing.id.toString() == activeProviderId && activeModelId.isNotBlank()) {
-                    activeModelId
-                } else {
-                    existing?.models?.firstOrNull()?.modelId ?: preset.sampleModels.first()
-                }
-            mutableStateOf(chosen)
-        }
-
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = colors.card,
@@ -907,21 +868,35 @@ private fun AiProviderStepContent(
                 tint = if (needsCredentials) colors.warning else colors.success,
                 modifier = Modifier.size(18.dp),
             )
-            Text(
-                text =
-                    if (needsCredentials) {
-                        "Pick any beginner provider below (Gemini AI Studio & NVIDIA NIM both offer free access) and paste an API key."
-                    } else {
-                        "Active model ready: $activeModelId. You can test or add extra fallback models anytime."
-                    },
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.foreground,
-            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text =
+                        if (needsCredentials) {
+                            "No key? Tap 'Use Free Kilo' below for instant keyless AI, or pick any free-tier provider (Gemini, NVIDIA NIM, Groq, Cerebras)."
+                        } else {
+                            "Active model ready: $activeModelId. You can test or add extra fallback models anytime."
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.foreground,
+                )
+                if (needsCredentials) {
+                    Button(
+                        onClick = {
+                            guides.firstOrNull { it.preset == ProviderPreset.KILO }?.let { selectedGuide = it }
+                            coordinator.activateKiloKeylessDefault()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.success),
+                    ) {
+                        Text("Use Free Kilo (No API Key)", fontSize = 12.sp, color = colors.onAccent)
+                    }
+                }
+            }
         }
     }
 
     Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         guides.forEach { guide ->
@@ -936,7 +911,7 @@ private fun AiProviderStepContent(
                     text = guide.preset.displayName,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (selected) colors.accent else colors.foreground,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                 )
             }
         }
@@ -974,91 +949,49 @@ private fun AiProviderStepContent(
         }
     }
 
-    Surface(shape = RoundedCornerShape(10.dp), color = colors.card, border = BorderStroke(1.dp, colors.border)) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = apiKey,
-                onValueChange = { apiKey = it },
-                label = {
-                    Text(if (preset == ProviderPreset.OLLAMA) "API Key (leave blank for Ollama)" else "Paste API Key")
-                },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = modelId,
-                onValueChange = { modelId = it },
-                label = { Text("Starter Model ID") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            val existingForPreset = providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) }
-            val quickChoices =
-                remember(preset, existingForPreset?.models) {
-                    (preset.sampleModels + existingForPreset?.models.orEmpty().map { it.modelId }).distinct().take(12)
-                }
-            if (quickChoices.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    quickChoices.forEach { mId ->
-                        val picked = modelId.trim().equals(mId, ignoreCase = true)
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (picked) colors.accentMuted else colors.secondary,
-                            border = BorderStroke(1.dp, if (picked) colors.accent else colors.border),
-                            onClick = {
-                                modelId = mId
-                                if (existingForPreset != null && apiKey.isNotBlank()) {
-                                    coordinator.selectModel(existingForPreset.id.toString(), mId)
-                                }
-                            },
-                        ) {
-                            Text(
-                                text = mId,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = if (picked) colors.accent else colors.secondaryForeground,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-                    }
-                }
-            }
-            OutlinedTextField(
-                value = baseUrl,
-                onValueChange = { baseUrl = it },
-                label = { Text("Endpoint URL") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val existingForPreset =
+        remember(providers, preset) { providers.firstOrNull { it.name.equals(preset.displayName, ignoreCase = true) } }
+    val quickChoices =
+        remember(preset, existingForPreset?.models) {
+            (preset.sampleModels + existingForPreset?.models.orEmpty().map { it.modelId }).distinct().take(12)
+        }
+
+    ProviderConfigForm(
+        preset = preset,
+        providers = providers,
+        activeProviderId = activeProviderId,
+        activeModelId = activeModelId,
+        chipModelIds = quickChoices,
+        apiKeyLabelDefault = "Paste API Key",
+        apiKeyPlaceholder = null,
+        urlLabel = "Endpoint URL",
+        modelLabel = "Starter Model ID",
+        modelFirst = true,
+        showFreeChipBadge = false,
+        statusFooterText = modelFetchStatus,
+        onSelectExistingModel = { providerId, selectedModelId -> coordinator.selectModel(providerId, selectedModelId) },
+    ) { apiKeyDraft, baseUrlDraft, modelIdDraft ->
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { coordinator.fetchLiveModelsForPreset(preset, apiKeyDraft, baseUrlDraft, modelIdDraft) },
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
             ) {
-                Button(
-                    onClick = { coordinator.fetchLiveModelsForPreset(preset, apiKey, baseUrl, modelId) },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-                ) {
-                    Text("Save & Test Models", color = colors.onAccent, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    onClick = { coordinator.upsertProvider(preset, apiKey, baseUrl, modelId) },
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Text("Save Only", fontSize = 12.sp)
-                }
-                OutlinedButton(onClick = onOpenFullSettings, shape = RoundedCornerShape(8.dp)) {
-                    Icon(Icons.Outlined.Tune, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("All 18 Providers", fontSize = 12.sp)
-                }
+                Text("Save & Test Models", color = colors.onAccent, fontSize = 12.sp)
             }
-            if (!modelFetchStatus.isNullOrBlank()) {
-                Text(modelFetchStatus, style = MaterialTheme.typography.bodySmall, color = colors.accent)
+            OutlinedButton(
+                onClick = { coordinator.upsertProvider(preset, apiKeyDraft, baseUrlDraft, modelIdDraft) },
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text("Save Only", fontSize = 12.sp)
+            }
+            OutlinedButton(onClick = onOpenFullSettings, shape = RoundedCornerShape(8.dp)) {
+                Icon(Icons.Outlined.Tune, null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("All ${ProviderPreset.entries.size} Providers", fontSize = 12.sp)
             }
         }
     }

@@ -19,7 +19,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * Port of gemini-cli `LoopDetectionService` + Andee error-repeat guard: 3-layer detection:
+ * Three-layer autonomous loop detection and recovery service:
  * 1. Tool-call cycle detection (exact period cycles k=1..5 repeated >= 5 times, plus repeated identical errors >= 3).
  * 2. Streaming text chunk hashing outside markdown code fences, tables, lists, and blockquotes.
  * 3. LLM loop evaluator after 30 turns with iterative recovery prompt injection before hard halt.
@@ -48,6 +48,7 @@ class LoopDetectionService(
 
     private val toolSignatureHistory = mutableListOf<String>()
     private val recentToolErrorSignatures = mutableListOf<String>()
+    private val recentNonErrorOutputSignatures = mutableListOf<String>()
     private val contentHashCounts = LinkedHashMap<String, MutableList<Int>>()
     private var streamBuffer = StringBuilder()
     private var inMarkdownCodeFence = false
@@ -73,6 +74,7 @@ class LoopDetectionService(
     fun resetForNewUserTurn() {
         toolSignatureHistory.clear()
         recentToolErrorSignatures.clear()
+        recentNonErrorOutputSignatures.clear()
         resetContentTracking()
         turnsSinceReset = 0
         nextLlmCheckTurn = llmCheckAfterTurns
@@ -92,11 +94,13 @@ class LoopDetectionService(
         canonicalArgsJson: String,
         isError: Boolean = false,
         errorSnippet: String = "",
+        outputSnippet: String = errorSnippet,
     ): LoopDetectionResult {
         val canonicalName =
             when (toolName) {
                 "update_task_board",
-                "update_steps" -> "write_todos"
+                "update_steps",
+                "update_todos" -> "write_todos"
                 else -> toolName
             }
         if (!isError && canonicalName in restartChainOnSuccessTools) {
@@ -123,8 +127,9 @@ class LoopDetectionService(
             toolSignatureHistory.removeAt(0)
         }
 
-        // Layer 1a (Andee): Identical repeated tool failure 3 consecutive times -> 1 recovery warning, 4th halts.
+        // Layer 1a: Identical repeated tool failure 3 consecutive times -> 1 recovery warning, 4th halts.
         if (isError) {
+            recentNonErrorOutputSignatures.clear()
             val errSig = sha256("$toolName::ERR::${errorSnippet.take(160)}")
             recentToolErrorSignatures.add(errSig)
             if (recentToolErrorSignatures.size > 10) recentToolErrorSignatures.removeAt(0)
@@ -138,6 +143,23 @@ class LoopDetectionService(
             }
         } else {
             recentToolErrorSignatures.clear()
+            // Zero-novelty output streak: detect identical stagnant responses on repeated calls.
+            if (outputSnippet.isNotBlank()) {
+                val outSig = sha256("$canonicalName::OUT::${outputSnippet.trim().take(240)}")
+                recentNonErrorOutputSignatures.add(outSig)
+                if (recentNonErrorOutputSignatures.size > 10) recentNonErrorOutputSignatures.removeAt(0)
+                if (
+                    recentNonErrorOutputSignatures.size >= 4 &&
+                        recentNonErrorOutputSignatures.takeLast(4).distinct().size == 1
+                ) {
+                    return LoopDetectionResult(
+                        detected = true,
+                        loopType = LoopType.TOOL_CALL_LOOP,
+                        reason = "Tool '$toolName' returned identical stagnant output 4 consecutive times.",
+                        recoverable = recoveryPromptsIssued < 1,
+                    )
+                }
+            }
         }
 
         // Layer 1b (DSH repeat-tool-reminder): consecutive identical canonical calls (3 = gentle warning, 4th+ = halt).

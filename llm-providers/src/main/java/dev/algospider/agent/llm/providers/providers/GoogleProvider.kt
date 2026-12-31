@@ -27,6 +27,7 @@ import dev.algospider.agent.llm.providers.Provider
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.llm.providers.TextGenerationParams
 import dev.algospider.agent.llm.providers.mergeCustomBody
+import dev.algospider.agent.llm.providers.providers.shared.SseStreamRunner
 import dev.algospider.agent.llm.providers.providers.vertex.ServiceAccountTokenProvider
 import dev.algospider.agent.llm.providers.registry.ModelRegistry
 import dev.algospider.agent.llm.providers.removeElements
@@ -39,10 +40,7 @@ import dev.algospider.agent.llm.streaming.jsonPrimitiveOrNull
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 import kotlinx.serialization.json.JsonArray
@@ -67,10 +65,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.sse.EventSource
-import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 import org.apache.commons.text.StringEscapeUtils
 
 private const val TAG = "GoogleProvider"
@@ -176,7 +170,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                 ?: modelId
                         val abilities =
                             if (type == ModelType.CHAT) {
-                                ModelRegistry.MODEL_ABILITIES.getData(modelId).ifEmpty { listOf(ModelAbility.TOOL) }
+                                ModelRegistry.resolveAbilitiesOrNull(modelId) ?: listOf(ModelAbility.TOOL)
                             } else {
                                 emptyList()
                             }
@@ -187,7 +181,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     }
                 } else {
                     for ((id, display) in ProviderUrlNormalizer.parseOpenAiOrOllamaModels(bodyObject)) {
-                        val abilities = ModelRegistry.MODEL_ABILITIES.getData(id).ifEmpty { listOf(ModelAbility.TOOL) }
+                        val abilities = ModelRegistry.resolveAbilitiesOrNull(id) ?: listOf(ModelAbility.TOOL)
                         collected.putIfAbsent(
                             id,
                             Model(modelId = id, displayName = display, type = ModelType.CHAT, abilities = abilities),
@@ -245,8 +239,15 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 }
 
                 val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+                val blockReason =
+                    bodyJson["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitiveOrNull?.contentOrNull
+                if (blockReason != null) {
+                    throw RuntimeException("Prompt feedback: $blockReason")
+                }
 
-                val candidates = bodyJson["candidates"]!!.jsonArray
+                val candidates =
+                    bodyJson["candidates"]?.jsonArray
+                        ?: throw RuntimeException("Google response missing candidates: ${bodyStr.take(240)}")
                 val usage = bodyJson["usageMetadata"]?.jsonObject
 
                 return@withContext MessageChunk(
@@ -271,29 +272,28 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         providerSetting: ProviderSetting.Google,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): Flow<MessageChunk> = callbackFlow {
-        val factory = EventSources.createFactory(client)
-        var activeEventSource: EventSource? = null
-        var emittedAnyChunk = false
+    ): Flow<MessageChunk> {
+        return SseStreamRunner.runWithCompatRetries(
+            client = client,
+            maxCompatLevel = 1,
+            providerIdForCooldown = providerSetting.id.toString(),
+            buildRequest = { compatLevel ->
+                val stripThinking = compatLevel > 0
+                val requestBody = buildCompletionRequestBody(messages, params, stripThinking = stripThinking)
+                val url =
+                    buildUrl(
+                            providerSetting = providerSetting,
+                            path =
+                                if (providerSetting.vertexAI) {
+                                    "publishers/google/models/${params.model.modelId}:streamGenerateContent"
+                                } else {
+                                    "models/${params.model.modelId}:streamGenerateContent"
+                                },
+                        )
+                        .newBuilder()
+                        .addQueryParameter("alt", "sse")
+                        .build()
 
-        suspend fun startAttempt(stripThinking: Boolean) {
-            val requestBody = buildCompletionRequestBody(messages, params, stripThinking = stripThinking)
-
-            val url =
-                buildUrl(
-                        providerSetting = providerSetting,
-                        path =
-                            if (providerSetting.vertexAI) {
-                                "publishers/google/models/${params.model.modelId}:streamGenerateContent"
-                            } else {
-                                "models/${params.model.modelId}:streamGenerateContent"
-                            },
-                    )
-                    .newBuilder()
-                    .addQueryParameter("alt", "sse")
-                    .build()
-
-            val request =
                 transformRequest(
                     providerSetting = providerSetting,
                     request =
@@ -304,103 +304,59 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                             .configureReferHeaders(providerSetting.baseUrl)
                             .build(),
                 )
-
-            Log.i(TAG, "streamText(stripThinking=$stripThinking): ${json.encodeToString(requestBody)}")
-
-            val listener =
-                object : EventSourceListener() {
-                    override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                        Log.i(TAG, "onEvent: $data")
-
-                        try {
-                            val jsonData = json.parseToJsonElement(data).jsonObject
-                            val reason =
-                                jsonData["promptFeedback"]
-                                    ?.jsonObject
-                                    ?.get("blockReason")
-                                    ?.jsonPrimitiveOrNull
-                                    ?.contentOrNull
-                            if (reason != null) {
-                                close(RuntimeException("Prompt feedback: $reason"))
-                                return
-                            }
-                            val candidates = jsonData["candidates"]?.jsonArray ?: return
-                            if (candidates.isEmpty()) return
-                            val usage = parseUsageMeta(jsonData["usageMetadata"] as? JsonObject)
-                            val messageChunk =
-                                MessageChunk(
-                                    id = Uuid.random().toString(),
-                                    model = params.model.modelId,
-                                    choices =
-                                        candidates.mapIndexed { index, candidate ->
-                                            val candidateObj = candidate.jsonObject
-                                            val content = candidateObj["content"]?.jsonObject
-                                            val groundingMetadata = candidateObj["groundingMetadata"]?.jsonObject
-                                            val finishReason =
-                                                candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull
-
-                                            val message =
-                                                content?.let {
-                                                    parseMessage(
-                                                        buildJsonObject {
-                                                            put("role", JsonPrimitive("model"))
-                                                            put("content", it)
-                                                            groundingMetadata?.let { groundingMetadata ->
-                                                                put("groundingMetadata", groundingMetadata)
-                                                            }
-                                                        }
-                                                    )
-                                                }
-
-                                            UIMessageChoice(
-                                                index = index,
-                                                delta = message,
-                                                message = null,
-                                                finishReason = finishReason,
-                                            )
-                                        },
-                                    usage = usage,
-                                )
-
-                            emittedAnyChunk = true
-                            trySend(messageChunk)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                            println("[onEvent] 解析错误: $data")
-                        }
-                    }
-
-                    override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                        val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                        println("[onFailure] ${failure.message}")
-                        if (
-                            !emittedAnyChunk &&
-                                !stripThinking &&
-                                response?.code == 400 &&
-                                failure.message.orEmpty().contains("thinking", ignoreCase = true)
-                        ) {
-                            runCatching { eventSource.cancel() }
-                            this@callbackFlow.launch { startAttempt(true) }
-                            return
-                        }
-                        close(failure)
-                    }
-
-                    override fun onClosed(eventSource: EventSource) {
-                        println("[awaitClose] 连接已关闭")
-                        close()
-                    }
+            },
+            onSseEvent = { _, _, _, _, data, emitChunk, _, _, fail ->
+                val jsonData =
+                    runCatching { json.parseToJsonElement(data).jsonObject }
+                        .onFailure { Log.w(TAG, "Malformed Gemini SSE frame skipped: ${it.message}") }
+                        .getOrNull() ?: return@runWithCompatRetries
+                val reason =
+                    jsonData["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitiveOrNull?.contentOrNull
+                if (reason != null) {
+                    fail(RuntimeException("Prompt feedback: $reason"))
+                    return@runWithCompatRetries
                 }
-
-            activeEventSource = factory.newEventSource(request, listener)
-        }
-
-        startAttempt(false)
-
-        awaitClose {
-            println("[awaitClose] 关闭eventSource")
-            activeEventSource?.cancel()
-        }
+                val candidates = jsonData["candidates"]?.jsonArray ?: return@runWithCompatRetries
+                if (candidates.isEmpty()) return@runWithCompatRetries
+                val usage = parseUsageMeta(jsonData["usageMetadata"] as? JsonObject)
+                val messageChunk =
+                    MessageChunk(
+                        id = Uuid.random().toString(),
+                        model = params.model.modelId,
+                        choices =
+                            candidates.mapIndexed { index, candidate ->
+                                val candidateObj = candidate.jsonObject
+                                val content = candidateObj["content"]?.jsonObject
+                                val groundingMetadata = candidateObj["groundingMetadata"]?.jsonObject
+                                val finishReason = candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull
+                                val message =
+                                    content?.let {
+                                        parseMessage(
+                                            buildJsonObject {
+                                                put("role", JsonPrimitive("model"))
+                                                put("content", it)
+                                                groundingMetadata?.let { gm -> put("groundingMetadata", gm) }
+                                            }
+                                        )
+                                    }
+                                UIMessageChoice(
+                                    index = index,
+                                    delta = message,
+                                    message = null,
+                                    finishReason = finishReason,
+                                )
+                            },
+                        usage = usage,
+                    )
+                emitChunk(messageChunk)
+            },
+            shouldRetryHttpFailure = { compatLevel, emittedAnyChunk, statusCode, failure ->
+                !emittedAnyChunk &&
+                    compatLevel == 0 &&
+                    statusCode == 400 &&
+                    failure.message.orEmpty().contains("thinking", ignoreCase = true)
+            },
+        )
     }
 
     private fun buildCompletionRequestBody(
@@ -860,8 +816,9 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         return TokenUsage(
             promptTokens = promptTokens,
             completionTokens = candidatesTokens + thoughtTokens,
-            totalTokens = totalTokens,
             cachedTokens = cachedTokens,
+            totalTokens = totalTokens,
+            reasoningTokens = thoughtTokens,
         )
     }
 

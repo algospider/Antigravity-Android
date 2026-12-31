@@ -40,6 +40,42 @@ internal fun mapExifOrientationToTransform(orientation: Int): ExifTransformType 
         else -> ExifTransformType.NONE
     }
 
+@Volatile private var contentResolverHook: ((String) -> Pair<ByteArray, String?>?)? = null
+
+fun registerContentUriResolver(resolver: ((String) -> Pair<ByteArray, String?>?)?) {
+    contentResolverHook = resolver
+}
+
+private fun looksLikeRawBase64(value: String): Boolean {
+    if (value.length < 24 || value.contains("://") || value.contains(' ')) return false
+    return value.all { ch ->
+        ch in 'A'..'Z' ||
+            ch in 'a'..'z' ||
+            ch in '0'..'9' ||
+            ch == '+' ||
+            ch == '/' ||
+            ch == '=' ||
+            ch == '-' ||
+            ch == '_'
+    }
+}
+
+private fun detectImageMimeFromBytes(bytes: ByteArray): String =
+    when {
+        bytes.size >= 8 &&
+            bytes
+                .copyOfRange(0, 8)
+                .contentEquals(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)) -> "image/png"
+        bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
+        bytes.size >= 12 &&
+            bytes.copyOfRange(0, 4).toString(Charsets.US_ASCII) == "RIFF" &&
+            bytes.copyOfRange(8, 12).toString(Charsets.US_ASCII) == "WEBP" -> "image/webp"
+        bytes.size >= 6 &&
+            (bytes.copyOfRange(0, 6).toString(Charsets.US_ASCII) == "GIF89a" ||
+                bytes.copyOfRange(0, 6).toString(Charsets.US_ASCII) == "GIF87a") -> "image/gif"
+        else -> "image/png"
+    }
+
 fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<EncodedImage> = runCatching {
     when {
         this.url.startsWith("file://") -> {
@@ -57,14 +93,29 @@ fun UIMessagePart.Image.encodeBase64(withPrefix: Boolean = true): Result<Encoded
             )
         }
 
+        this.url.startsWith("content://") -> {
+            val resolved =
+                contentResolverHook?.invoke(this.url)
+                    ?: throw IllegalArgumentException("No ContentResolver registered for content URI: ${this.url}")
+            val (bytes, detectedMime) = resolved
+            val mimeType = detectedMime ?: detectImageMimeFromBytes(bytes)
+            val encoded = java.util.Base64.getEncoder().encodeToString(bytes)
+            EncodedImage(base64 = if (withPrefix) "data:$mimeType;base64,$encoded" else encoded, mimeType = mimeType)
+        }
+
         this.url.startsWith("data:") -> {
-            // 从 data URL 提取 mime type
-            val mimeType = url.substringAfter("data:").substringBefore(";")
-            EncodedImage(base64 = url, mimeType = mimeType)
+            val mimeType = url.substringAfter("data:").substringBefore(";").ifBlank { "image/png" }
+            val payload = if (withPrefix) url else url.substringAfter("base64,", url)
+            EncodedImage(base64 = payload, mimeType = mimeType)
         }
         this.url.startsWith("http") -> {
-            // HTTP URL 无法确定 mime type，默认使用 image/png
             EncodedImage(base64 = url, mimeType = "image/png")
+        }
+        looksLikeRawBase64(this.url) -> {
+            val rawClean = url.trim()
+            val decoded = runCatching { java.util.Base64.getDecoder().decode(rawClean) }.getOrNull()
+            val mimeType = if (decoded != null) detectImageMimeFromBytes(decoded) else "image/png"
+            EncodedImage(base64 = if (withPrefix) "data:$mimeType;base64,$rawClean" else rawClean, mimeType = mimeType)
         }
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
@@ -81,7 +132,16 @@ fun UIMessagePart.Video.encodeBase64(withPrefix: Boolean = true): Result<String>
             val encoded = file.encodeToBase64Streaming()
             if (withPrefix) "data:video/mp4;base64,$encoded" else encoded
         }
-
+        this.url.startsWith("content://") -> {
+            val resolved =
+                contentResolverHook?.invoke(this.url)
+                    ?: throw IllegalArgumentException("No ContentResolver registered for content URI: ${this.url}")
+            val mime = resolved.second ?: "video/mp4"
+            val encoded = java.util.Base64.getEncoder().encodeToString(resolved.first)
+            if (withPrefix) "data:$mime;base64,$encoded" else encoded
+        }
+        this.url.startsWith("data:") -> if (withPrefix) url else url.substringAfter("base64,", url)
+        looksLikeRawBase64(this.url) -> if (withPrefix) "data:video/mp4;base64,${url.trim()}" else url.trim()
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
 }
@@ -97,7 +157,16 @@ fun UIMessagePart.Audio.encodeBase64(withPrefix: Boolean = true): Result<String>
             val encoded = file.encodeToBase64Streaming()
             if (withPrefix) "data:audio/mp3;base64,$encoded" else encoded
         }
-
+        this.url.startsWith("content://") -> {
+            val resolved =
+                contentResolverHook?.invoke(this.url)
+                    ?: throw IllegalArgumentException("No ContentResolver registered for content URI: ${this.url}")
+            val mime = resolved.second ?: "audio/mp3"
+            val encoded = java.util.Base64.getEncoder().encodeToString(resolved.first)
+            if (withPrefix) "data:$mime;base64,$encoded" else encoded
+        }
+        this.url.startsWith("data:") -> if (withPrefix) url else url.substringAfter("base64,", url)
+        looksLikeRawBase64(this.url) -> if (withPrefix) "data:audio/mp3;base64,${url.trim()}" else url.trim()
         else -> throw IllegalArgumentException("Unsupported URL format: $url")
     }
 }

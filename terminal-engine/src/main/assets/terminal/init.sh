@@ -12,6 +12,7 @@ fi
 export PROOT_ASSUME_NEW_SECCOMP=1
 export PROOT_F2FS_WORKAROUND=1
 export PROOT_L2S_DIR="${LOCAL:-/data/local/tmp}/sandbox/.l2s"
+export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 mkdir -p "$PROOT_L2S_DIR" 2>/dev/null || true
 
 # Desktop-class multi-core CPU, GPU passthrough, & interactive shell defaults
@@ -54,10 +55,12 @@ export CARGO_HOME="${CARGO_HOME:-/home/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/home/.rustup}"
 export GOPATH="${GOPATH:-/home/go}"
 export TMPDIR="${TMPDIR:-/tmp}"
+export SSL_CERT_DIR="/etc/ssl/certs:/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
     export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
     export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 fi
 export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig"
 mkdir -p /home/.local/bin /home/.npm-global/bin /home/.cargo/bin /home/go/bin 2>/dev/null || true
@@ -73,26 +76,16 @@ export PS1="\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\] \\$ "
 
 source "$LOCAL/bin/utils"
 
-# --- proot link2symlink fixups ----------------------------------------------
-# Android blocks link(2); proot's --link2symlink fakes hardlinks using
-# ".l2s.*" files. Upstream proot has known bugs here (termux/proot #252 and
-# #393; fixes in PRs #394/#395 not yet merged): a dangling ".l2s.*"
-# intermediate makes the next link() fail with EPERM, so dpkg dies with
-#   dpkg: error: error creating new backup file '/var/lib/dpkg/status-old':
-#   Permission denied            -> apt exits with code 100 / 2
-# Scrubbing broken chains before dpkg/apt runs restores a healthy database.
+# --- proot link2symlink fixup helper -----------------------------------------
 l2s_fixup() {
     local db=/var/lib/dpkg f b
     [ -d "$db" ] || return 0
-    # 1. dangling intermediates (.l2s.XNNNN -> missing payload)
     for f in "$db"/.l2s.*; do
         [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f" 2>/dev/null
     done
-    # 2. backup symlinks left dangling (status-old, diversions-old, *-new)
     for f in "$db"/*-old "$db"/*-new; do
         [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f" 2>/dev/null
     done
-    # 3. orphaned payloads whose intermediate is gone
     for f in "$db"/.l2s.*.*; do
         [ -f "$f" ] || continue
         b=${f##*/}
@@ -101,81 +94,11 @@ l2s_fixup() {
     return 0
 }
 
-# Install dpkg/apt/apt-get wrappers that run the cleanup above before the
-# real tool. Written on every shell start so they always match this build.
-# Locations: /usr/local/bin (guest PATH + sudo secure_path) and $LOCAL/bin
-# (host-PATH contexts such as ubuntuProcess / agent sessions).
-install_fixup_wrappers() {
-    local d b tmp="/tmp/.antigravity-fixup.$$"
-    cat > "$tmp" <<'WRAP'
-#!/bin/sh
-# Antigravity fixup wrapper for proot --link2symlink bugs (termux/proot #252/#393):
-# dangling .l2s.* chains in /var/lib/dpkg break dpkg's atomic backup with
-# "Permission denied" (apt error 100/2). Scrub them, then run the real tool.
-db=/var/lib/dpkg
-if [ -d "$db" ]; then
-    for f in "$db"/.l2s.*; do
-        [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f" 2>/dev/null
-    done
-    for f in "$db"/*-old "$db"/*-new; do
-        [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f" 2>/dev/null
-    done
-    for f in "$db"/.l2s.*.*; do
-        [ -f "$f" ] || continue
-        b=${f##*/}
-        [ -e "$db/${b%.*}" ] || rm -f "$f" 2>/dev/null
-    done
+# Container-wide configuration (apt/dpkg hooks, policy-rc.d, CA bundle, sudo) is prepared cleanly by GuestToolchainShims.
+if [ ! -e /etc/resolv.conf ] && [ -d /etc ]; then
+    printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf 2>/dev/null || true
 fi
-bin="/usr/bin/${0##*/}"
-if [ -x /usr/bin/eatmydata ] && [ "${ANTIGRAVITY_NO_EATMYDATA:-0}" != "1" ]; then
-    exec /usr/bin/eatmydata "$bin" "$@"
-fi
-exec "$bin" "$@"
-WRAP
-    for d in /usr/local/bin /usr/local/sbin; do
-        [ -n "$d" ] || continue
-        [ -d "$d" ] || mkdir -p "$d" 2>/dev/null || continue
-        for b in dpkg apt apt-get; do
-            cp "$tmp" "$d/$b" 2>/dev/null && chmod 755 "$d/$b" 2>/dev/null
-        done
-    done
-    rm -f "$tmp"
-    # Ensure python & pip shims plus PEP 668 pip config are ready for user scripts & tools
-    if [ -x /usr/bin/python3 ] && [ -d /usr/local/bin ]; then
-        printf '#!/bin/sh\nexec /usr/bin/python3 "$@"\n' > /usr/local/bin/python 2>/dev/null && chmod 755 /usr/local/bin/python 2>/dev/null || true
-    fi
-    if [ -x /usr/bin/pip3 ] && [ -d /usr/local/bin ]; then
-        printf '#!/bin/sh\nexport PIP_BREAK_SYSTEM_PACKAGES="${PIP_BREAK_SYSTEM_PACKAGES:-1}"\nexec /usr/bin/pip3 "$@"\n' > /usr/local/bin/pip 2>/dev/null && chmod 755 /usr/local/bin/pip 2>/dev/null || true
-    fi
-    if [ ! -f /etc/pip.conf ] && [ -d /etc ]; then
-        printf '[global]\nbreak-system-packages = true\n' > /etc/pip.conf 2>/dev/null || true
-    fi
-    # Pass-through sudo shim: Android Zygote sets PR_SET_NO_NEW_PRIVS which breaks setuid sudo inside PRoot
-    # even though UID inside PRoot is already 0 (root). Strip common flags and run directly.
-    if [ -d /usr/local/bin ]; then
-        cat > /usr/local/bin/sudo 2>/dev/null <<'SUDOSHIM'
-#!/bin/sh
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -E|-H|-n|-S|-k|-b|-P|-A|--preserve-env|--non-interactive) shift ;;
-        -u|-g) shift 2 2>/dev/null || shift ;;
-        --) shift; break ;;
-        -*) shift ;;
-        *) break ;;
-    esac
-done
-[ $# -gt 0 ] || exit 0
-exec "$@"
-SUDOSHIM
-        chmod 755 /usr/local/bin/sudo 2>/dev/null || true
-    fi
-    if [ ! -e /etc/resolv.conf ] && [ -d /etc ]; then
-        printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf 2>/dev/null || true
-    fi
-    chmod 1777 /tmp 2>/dev/null || true
-    return 0
-}
-install_fixup_wrappers
+chmod 1777 /tmp /var/tmp 2>/dev/null || true
 
 runpkg() {
     sh -c "$*"
@@ -278,4 +201,6 @@ groups() {
 # shellcheck disable=SC2164
 # Land in a valid guest dir silently — host absolute paths can fail under
 # proot on some kernels, so fall back through guest homes.
-cd "$WKDIR" 2>/dev/null || cd /home 2>/dev/null || cd /root 2>/dev/null || cd / 2>/dev/null || true
+if ! cd "$WKDIR" 2>/dev/null; then
+    cd /home 2>/dev/null || cd /root 2>/dev/null || cd / 2>/dev/null || true
+fi

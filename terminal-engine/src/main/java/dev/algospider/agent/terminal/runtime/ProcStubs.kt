@@ -15,27 +15,27 @@ object ProcStubs {
     const val CAP_LAST_CAP: String = "40\n"
     const val INOTIFY_MAX_USER_WATCHES: String = "8192\n"
     const val PCI_DEVICES: String = ""
+    const val OVERFLOW_UID_GID: String = "65534\n"
 
-    val STAT: String =
-        """
-        cpu  1957 0 2877 93280 262 342 254 87 0 0
-        cpu0 31 0 226 12027 82 10 4 9 0 0
-        cpu1 45 0 664 11144 21 263 233 12 0 0
-        cpu2 494 0 537 11283 27 10 3 8 0 0
-        cpu3 359 0 234 11723 24 26 5 7 0 0
-        cpu4 295 0 268 11772 10 12 2 12 0 0
-        cpu5 270 0 251 11833 15 3 1 10 0 0
-        cpu6 430 0 520 11386 30 8 1 12 0 0
-        cpu7 30 0 172 12108 50 8 1 13 0 0
-        intr 127541 38 290 0 0 0 0 4 0 1 0 0 25329 258 0 5777 277 0 0
-        ctxt 140223
-        btime 1680020856
-        processes 772
-        procs_running 2
-        procs_blocked 0
-        softirq 75663 0 5903 6 25375 10774 0 243 11685 0 21677
-        """
-            .trimIndent() + "\n"
+    fun buildDynamicStat(cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 32)): String {
+        val count = cpuCores.coerceIn(1, 32)
+        return buildString {
+            appendLine("cpu  1957 0 2877 93280 262 342 254 87 0 0")
+            for (core in 0 until count) {
+                appendLine("cpu$core 120 0 240 11500 24 12 4 9 0 0")
+            }
+            appendLine("intr 127541 38 290 0 0 0 0 4 0 1 0 0 25329 258 0 5777 277 0 0")
+            appendLine("ctxt 140223")
+            appendLine("btime 1680020856")
+            appendLine("processes 772")
+            appendLine("procs_running 2")
+            appendLine("procs_blocked 0")
+            appendLine("softirq 75663 0 5903 6 25375 10774 0 243 11685 0 21677")
+        }
+    }
+
+    val STAT: String
+        get() = buildDynamicStat()
 
     val VMSTAT: String =
         """

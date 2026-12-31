@@ -67,8 +67,8 @@ data class HistoryTurn(
 }
 
 /**
- * Port of gemini-cli `historyHardening.ts` + Andee `LocalBrain.answerDanglingCalls`: Guarantees strict API invariants
- * before any turn hits Gemini / Claude / OpenAI / DeepSeek:
+ * Guarantees strict API invariants and repairs dangling tool calls before any turn hits Gemini / Claude / OpenAI /
+ * DeepSeek:
  * 1. Non-empty turns only (interruptions or empty thoughts become clean placeholders when adjacent to tool calls).
  * 2. Every MODEL `FunctionCall` is paired with a subsequent USER `FunctionResponse` (repairing lost/dangling calls).
  * 3. Every orphan `FunctionResponse` without a matching `FunctionCall` is dropped cleanly.
@@ -395,5 +395,49 @@ object HistoryHardening {
                 )
             else -> null
         }
+    }
+
+    /**
+     * Converts recent turns into tool-free plain-text [UIMessage]s for auxiliary passes (`tools = emptyList()`) so
+     * strict OpenAI/Anthropic endpoints never reject orphan `tool_use` / `tool_calls` blocks without tool schemas.
+     */
+    fun toPlainTextMessages(
+        turns: List<HistoryTurn>,
+        callArgsLimit: Int = 200,
+        resultLimit: Int = 600,
+    ): List<UIMessage> {
+        val out = mutableListOf<UIMessage>()
+        for (turn in turns) {
+            val text =
+                turn.parts
+                    .mapNotNull { part ->
+                        when (part) {
+                            is HistoryPart.Text -> if (part.thought) null else part.text
+                            is HistoryPart.FunctionCall ->
+                                "[ToolCall ${part.name}(${part.argsJson.take(callArgsLimit)})]"
+                            is HistoryPart.FunctionResponse ->
+                                "[ToolResult ${part.name}: ${part.responseText.take(resultLimit)}]"
+                            else -> null
+                        }
+                    }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+                    .trim()
+            if (text.isBlank()) continue
+            val role = if (turn.role == TurnRole.MODEL) MessageRole.ASSISTANT else MessageRole.USER
+            val prev = out.lastOrNull()
+            if (prev != null && prev.role == role) {
+                val mergedText =
+                    (prev.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } + "\n" + text)
+                        .trim()
+                out[out.lastIndex] = UIMessage(role = role, parts = listOf(UIMessagePart.Text(mergedText)))
+            } else {
+                out.add(UIMessage(role = role, parts = listOf(UIMessagePart.Text(text))))
+            }
+        }
+        if (out.firstOrNull()?.role == MessageRole.ASSISTANT) {
+            out.add(0, UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(CONTINUATION_SENTINEL))))
+        }
+        return out
     }
 }

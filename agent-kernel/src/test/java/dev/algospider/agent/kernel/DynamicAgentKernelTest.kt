@@ -640,4 +640,23 @@ class DynamicAgentKernelTest {
             assertThat(promptOrder).containsExactly("First task", "Queued second", "Queued third").inOrder()
         }
     }
+
+    @Test
+    fun `timeline tracker preserves elapsed reasoning duration across content and tool boundaries`() {
+        val tracker = TimelineSegmentTracker(turnStartMs = System.currentTimeMillis() - 50L)
+        assertThat(tracker.markReasoningAdded()).isFalse()
+        Thread.sleep(30)
+        val closed = tracker.completeActiveReasoning()
+        assertThat(closed).isNotNull()
+        assertThat(closed!!.second).isAtLeast(25L)
+
+        // Second reasoning segment rotated at tool boundary also preserves elapsed duration rather than resetting to 0
+        assertThat(tracker.markReasoningAdded()).isFalse()
+        Thread.sleep(25)
+        tracker.markNarrativeAdded()
+        val rotation = tracker.rotateAtToolBoundary()
+        assertThat(rotation.closingReasoningId).isNotNull()
+        assertThat(rotation.closingNarrativeId).isNotNull()
+        assertThat(rotation.reasoningElapsedMs).isAtLeast(20L)
+    }
 }

@@ -111,9 +111,9 @@ object DeviceSetupCatalog {
                     importanceLabel = "Required for /sdcard repos",
                     granted = snap.storageGranted,
                     beginnerWhy =
-                        "Lets Antigravity open project folders inside Downloads, Documents, or /sdcard and mount them inside Ubuntu Linux.",
+                        "Lets Botix open project folders inside Downloads, Documents, or /sdcard and mount them inside Ubuntu Linux.",
                     androidVersionNote =
-                        "Android 11+ (API ${profile.sdkInt}): opens the 'All files access' toggle page. Turn on the switch for Antigravity.",
+                        "Android 11+ (API ${profile.sdkInt}): opens the 'All files access' toggle page. Turn on the switch for Botix.",
                     actionLabel = if (snap.storageGranted) "Granted" else "Open Toggle",
                 )
             } else {
@@ -187,7 +187,7 @@ object DeviceSetupCatalog {
                     importanceLabel = "Required for local servers",
                     granted = snap.localNetworkGranted,
                     beginnerWhy =
-                        "Allows Antigravity to reach Ollama, LM Studio, local dev web servers, and LAN MCP tools on Android 16+.",
+                        "Allows Botix to reach Ollama, LM Studio, local dev web servers, and LAN MCP tools on Android 16+.",
                     androidVersionNote = "Android 16+ (API ${profile.sdkInt}): grant in the runtime popup or App Info.",
                     actionLabel = if (snap.localNetworkGranted) "Granted" else "Grant Access",
                 )
@@ -205,8 +205,8 @@ object DeviceSetupCatalog {
                     summary = "Samsung puts idle terminal apps into Deep Sleep unless marked Unrestricted.",
                     exactSteps =
                         listOf(
-                            "1. Tap 'Set Unrestricted' above, or open Phone Settings -> Apps -> Antigravity -> Battery -> choose Unrestricted.",
-                            "2. Go to Settings -> Device care -> Battery -> Background usage limits -> Never auto sleeping apps -> tap '+' and add Antigravity.",
+                            "1. Tap 'Set Unrestricted' above, or open Phone Settings -> Apps -> Botix -> Battery -> choose Unrestricted.",
+                            "2. Go to Settings -> Device care -> Battery -> Background usage limits -> Never auto sleeping apps -> tap '+' and add Botix.",
                             "3. If your Ubuntu build ever stops mid-install with Signal 9, open Settings -> Developer options -> turn ON 'Disable child process restrictions'.",
                         ),
                 )
@@ -218,9 +218,9 @@ object DeviceSetupCatalog {
                         "Xiaomi aggressively kills background terminals unless Autostart and Battery Saver exemptions are enabled.",
                     exactSteps =
                         listOf(
-                            "1. Open App Info -> Autostart -> turn ON for Antigravity.",
+                            "1. Open App Info -> Autostart -> turn ON for Botix.",
                             "2. In App Info -> Battery saver -> choose 'No restrictions'.",
-                            "3. Open Recent Apps screen -> long-press Antigravity card -> tap the Lock icon so HyperOS does not swipe-kill Ubuntu.",
+                            "3. Open Recent Apps screen -> long-press Botix card -> tap the Lock icon so HyperOS does not swipe-kill Ubuntu.",
                             "4. In Settings -> Additional settings -> Developer options -> enable 'Disable child process restrictions' (Android 12+).",
                         ),
                 )
@@ -234,7 +234,7 @@ object DeviceSetupCatalog {
                         listOf(
                             "1. Open App Info -> Battery usage -> turn ON 'Allow background activity' and 'Allow foreground activity'.",
                             "2. If visible on your phone, turn ON 'Allow auto-launch'.",
-                            "3. In Recent Apps, pull down or tap menu on Antigravity and choose Lock.",
+                            "3. In Recent Apps, pull down or tap menu on Botix and choose Lock.",
                             "4. For Android 12+, enable Developer options -> 'Disable child process restrictions' if large compiles stop.",
                         ),
                 )
@@ -245,9 +245,9 @@ object DeviceSetupCatalog {
                     summary = "Vivo and iQOO throttle background shells unless High Background Power is allowed.",
                     exactSteps =
                         listOf(
-                            "1. Open iManager or Settings -> Battery -> Background power consumption management -> set Antigravity to 'Don't restrict background power usage'.",
+                            "1. Open iManager or Settings -> Battery -> Background power consumption management -> set Botix to 'Don't restrict background power usage'.",
                             "2. Open App Info -> Permissions -> Autostart -> turn ON.",
-                            "3. Lock Antigravity in the Recent Apps switcher when running servers.",
+                            "3. Lock Botix in the Recent Apps switcher when running servers.",
                         ),
                 )
             AndroidOemFamily.GOOGLE_PIXEL ->
@@ -258,7 +258,7 @@ object DeviceSetupCatalog {
                         "Clean Android behavior; only Battery Unrestricted and Android 12+ Child Process exemption matter.",
                     exactSteps =
                         listOf(
-                            "1. Tap 'Set Unrestricted' above (Settings -> Apps -> Antigravity -> App battery usage -> Allow background usage -> Unrestricted).",
+                            "1. Tap 'Set Unrestricted' above (Settings -> Apps -> Botix -> App battery usage -> Allow background usage -> Unrestricted).",
                             "2. Optional for heavy compilation: Settings -> System -> Developer options -> enable 'Disable child process restrictions'.",
                         ),
                 )
@@ -269,7 +269,7 @@ object DeviceSetupCatalog {
                     summary = "Set App Launch to Manual so PowerGenie keeps terminal processes running.",
                     exactSteps =
                         listOf(
-                            "1. Open Phone Settings -> Apps -> Apps -> Antigravity -> Power usage details -> App launch.",
+                            "1. Open Phone Settings -> Apps -> Apps -> Botix -> Power usage details -> App launch.",
                             "2. Turn OFF 'Manage automatically'.",
                             "3. Keep ALL three toggles ON: Auto-launch, Secondary launch, and Run in background.",
                         ),
@@ -282,7 +282,7 @@ object DeviceSetupCatalog {
                         "Works out of the box once storage, notification, and unrestricted battery permissions are enabled.",
                     exactSteps =
                         listOf(
-                            "1. Grant All-Files Access (or Storage) so Antigravity can edit files anywhere on your device.",
+                            "1. Grant All-Files Access (or Storage) so Botix can edit files anywhere on your device.",
                             "2. Set Battery optimization to Unrestricted for long-running servers or apt/pip installs.",
                             "3. On Android 12+, if heavy compilers exit suddenly with Signal 9, toggle 'Disable child process restrictions' in Developer Options.",
                         ),
@@ -291,6 +291,18 @@ object DeviceSetupCatalog {
 
     fun providerGuides(): List<ProviderBeginnerGuide> =
         listOf(
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.KILO,
+                tagline = "Instant keyless gateway: free models (kilo-auto/free, Nemotron, Solar) with zero sign-up",
+                costBadge = "Free · No Key Needed",
+                signupUrl = "https://kilo.ai",
+                howToGetKey =
+                    listOf(
+                        "1. Leave API Key blank! Kilo Gateway serves verified ':free' and '-free' models without authentication.",
+                        "2. Tap 'Use Free Kilo (No Key)' or 'Save & Test Models' to load live free models immediately.",
+                        "3. Optional: add an API key from kilo.ai later if you want paid frontier models too.",
+                    ),
+            ),
             ProviderBeginnerGuide(
                 preset = ProviderPreset.GEMINI,
                 tagline = "Fast multimodal coding + free tier via Google AI Studio",
@@ -328,14 +340,102 @@ object DeviceSetupCatalog {
                     ),
             ),
             ProviderBeginnerGuide(
+                preset = ProviderPreset.CEREBRAS,
+                tagline = "Ultra-fast wafer-scale inference with generous free developer tier",
+                costBadge = "Free Tier Available",
+                signupUrl = "https://cloud.cerebras.ai",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at cloud.cerebras.ai with Google or GitHub.",
+                        "2. Generate a free API key and tap 'Save & Test Models'.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.SAMBANOVA,
+                tagline = "Fast open-weights Llama 3.3 70B & DeepSeek-R1 free developer tier",
+                costBadge = "Free Tier Available",
+                signupUrl = "https://cloud.sambanova.ai/apis",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at cloud.sambanova.ai/apis.",
+                        "2. Copy your SambaNova API key and tap 'Save & Test Models'.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.Z_AI,
+                tagline = "Free GLM-4.7-Flash, GLM-4.6V-Flash & GLM-4.5-Flash coding models",
+                costBadge = "Free Flash Models",
+                signupUrl = "https://z.ai/manage-apikey/apikey-list",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at z.ai/manage-apikey/apikey-list and create a free API key.",
+                        "2. Select 'glm-4.7-flash' or 'glm-4.6v-flash' (unlimited free models on Z.AI).",
+                    ),
+            ),
+            ProviderBeginnerGuide(
                 preset = ProviderPreset.OPENROUTER,
-                tagline = "One API key for Claude, Gemini, GPT, DeepSeek, and free models",
+                tagline = "One API key for Claude, Gemini, GPT, DeepSeek, and free ':free' models",
                 costBadge = "Free + Pay-as-you-go",
                 signupUrl = "https://openrouter.ai/keys",
                 howToGetKey =
                     listOf(
                         "1. Sign in at openrouter.ai/keys and generate a key ('sk-or-...').",
-                        "2. Tip: add ':free' models like deepseek/deepseek-chat:free for zero-cost testing.",
+                        "2. Tip: pick 'openrouter/free' or ':free' models for zero-cost coding.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.MISTRAL,
+                tagline = "Codestral & Devstral coding models with free Experiment tier",
+                costBadge = "Free Tier Available",
+                signupUrl = "https://console.mistral.ai/api-keys",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at console.mistral.ai and enable Experiment free plan.",
+                        "2. Create an API key and test devstral-small-2505 or codestral-latest.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.HUGGINGFACE,
+                tagline = "Free monthly inference allowance across open Qwen & DeepSeek routers",
+                costBadge = "Free Tier",
+                signupUrl = "https://huggingface.co/settings/tokens",
+                howToGetKey =
+                    listOf(
+                        "1. Create a Read / Inference token ('hf_...') at huggingface.co/settings/tokens.",
+                        "2. Paste it below and tap 'Save & Test Models'.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.GITHUB_MODELS,
+                tagline = "Free developer quota on GPT-4.1 & o3-mini using your GitHub PAT",
+                costBadge = "Free w/ GitHub",
+                signupUrl = "https://github.com/settings/tokens",
+                howToGetKey =
+                    listOf(
+                        "1. Create a fine-grained GitHub PAT with 'models:read' permission.",
+                        "2. Paste it below and select gpt-4.1 or o3-mini.",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.COHERE,
+                tagline = "Command A & Command R+ coding models via Cohere free trial key",
+                costBadge = "Free Trial Key",
+                signupUrl = "https://dashboard.cohere.com/api-keys",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at dashboard.cohere.com/api-keys and copy your Trial key.",
+                        "2. Paste below (uses OpenAI compatibility endpoint automatically).",
+                    ),
+            ),
+            ProviderBeginnerGuide(
+                preset = ProviderPreset.OPENCODE,
+                tagline = "OpenCode Zen curated coding endpoint with '-free' Flash/DeepSeek models",
+                costBadge = "Free Models + Key",
+                signupUrl = "https://opencode.ai/auth",
+                howToGetKey =
+                    listOf(
+                        "1. Sign in at opencode.ai/auth to create an API key (public unkeyed quota may rate-limit).",
+                        "2. Try mimo-v2.6-flash-free or deepseek-v4.1-flash-free.",
                     ),
             ),
             ProviderBeginnerGuide(
@@ -368,7 +468,7 @@ object DeviceSetupCatalog {
                 howToGetKey =
                     listOf(
                         "1. Start Ollama on this device (port 11434) or a PC on the same Wi-Fi.",
-                        "2. Set Base URL to http://127.0.0.1:11434/v1 (or your PC's LAN IP) — no API key needed.",
+                        "2. Set Base URL to http://127.0.0.1:11434/v1 (or your PC's LAN IP) with no API key needed.",
                         "3. On Android 16+, grant 'Local Network Access' in Step 2 so LAN connections work.",
                     ),
             ),
@@ -379,7 +479,7 @@ object DeviceSetupCatalog {
             WorkspaceFeatureGuide(
                 title = "1. Mission Tab (Your Autonomous AI Partner)",
                 subtitle =
-                    "Ask in plain English — the agent plans, reads files, writes code, and runs terminal commands.",
+                    "Ask in plain English; the agent plans, reads files, writes code, and runs terminal commands.",
                 beginnerTips =
                     listOf(
                         "Type @ to attach workspace files, git diffs, or live terminal output directly to your message.",
@@ -442,7 +542,12 @@ object DeviceSetupCatalog {
             QuickFixTip(
                 symptom = "'Permission denied' when opening folders in /sdcard or Downloads",
                 solution =
-                    "In Step 2 (Permissions), tap 'Open Toggle' on All-Files Storage Access and enable the switch for Antigravity, then start a new Terminal tab.",
+                    "In Step 2 (Permissions), tap 'Open Toggle' on All-Files Storage Access and enable the switch for Botix, OR use System Picker (SAF) to import any folder into fast App-Private POSIX storage without All-Files Access.",
+            ),
+            QuickFixTip(
+                symptom = "./gradlew, npm, or git symlinks fail inside /sdcard or Downloads",
+                solution =
+                    "Android mounts shared storage with MS_NOEXEC and blocks symlinks/chmod on FUSE. Tap 'Copy to Fast POSIX' on the workspace strip or run Gradle via 'sh ./gradlew'.",
             ),
             QuickFixTip(
                 symptom = "Local server (127.0.0.1 or Ollama on PC) fails on Android 16+",

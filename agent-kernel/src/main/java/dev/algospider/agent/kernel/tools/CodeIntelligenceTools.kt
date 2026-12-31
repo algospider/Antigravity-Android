@@ -315,6 +315,18 @@ class RecallMemoryTool : DeclarativeTool {
                     val label = "[Memory · ${entry.scope}] ${entry.filePath}\n${entry.content.trim().take(2400)}"
                     docs.add(Bm25Search.Document(item = label, text = entry.content, titleBoostText = entry.filePath))
                 }
+                context.memoryManager.listExperienceCards().forEach { card ->
+                    val label =
+                        "[ExperienceCard #${card.id} · ${card.title}] tags=${card.tags.joinToString(",")}\nProblem: ${card.problem}\nRoot cause: ${card.rootCause}\nVerified solution: ${card.verifiedSolution}"
+                    docs.add(
+                        Bm25Search.Document(
+                            item = label,
+                            text =
+                                "${card.title}\n${card.problem}\n${card.rootCause}\n${card.verifiedSolution}\n${card.tags.joinToString(" ")}",
+                            titleBoostText = card.title,
+                        )
+                    )
+                }
                 context.contextArchive.readAll().forEach { archived ->
                     val header = "[Archive #${archived.index} · ${archived.role.name}]"
                     val topicPart = archived.topicTitle?.let { " ($it)" }.orEmpty()
@@ -656,45 +668,44 @@ class RunDiagnosticsTool : DeclarativeTool {
                 val root = context.workspaceRootProvider()
                 val workDir = if (!dirPath.isNullOrBlank()) PathSafety.resolveSafePath(root, dirPath) ?: root else root
                 val (stackLabel, command) = detectCheckCommand(workDir)
-                onLiveOutput("Running $stackLabel diagnostics: $command")
+                onLiveOutput("Running static structural sweep + $stackLabel diagnostics...")
+                val structuralIssues = runStructuralSweep(workDir)
                 val res = context.shellBridge.execute(command, workDir, timeoutSec)
                 val out = buildString {
                     append("Diagnostics Stack: ").append(stackLabel).append('\n')
                     append("Command: `").append(command).append("`\n")
                     append("Exit Code: ").append(res.exitCode).append('\n')
+                    if (structuralIssues.isNotEmpty()) {
+                        append("\nInline Structural Syntax Check (${structuralIssues.size} issue(s)):\n")
+                        structuralIssues.take(15).forEach { append("- ").append(it).append('\n') }
+                    } else {
+                        append("Inline Structural Syntax Check: PASS\n")
+                    }
                     if (res.output.isNotBlank()) append("\nOutput:\n").append(res.output.truncateWithNotice(20_000))
                     if (res.error.isNotBlank()) append("\nError:\n").append(res.error.truncateWithNotice(8_000))
                 }
-                return ToolExecutionResult(llmContent = out.trimEnd(), isError = res.exitCode != 0 || res.timedOut)
+                val hasErr = res.exitCode != 0 || res.timedOut || structuralIssues.isNotEmpty()
+                return ToolExecutionResult(llmContent = out.trimEnd(), isError = hasErr)
             }
         }
     }
 
-    private fun detectCheckCommand(workDir: File): Pair<String, String> {
-        val topFiles = workDir.listFiles()?.map { it.name.lowercase() }?.toSet().orEmpty()
-        val sampleFiles = WorkspaceDiscovery.globFiles(workDir, "**/*", respectIgnoreFiles = true, maxResults = 250)
-        return when {
-            "gradlew" in topFiles || "build.gradle.kts" in topFiles || "build.gradle" in topFiles -> {
-                val gradleBin = if ("gradlew" in topFiles) "./gradlew" else "gradle"
-                "Gradle/Kotlin" to "$gradleBin compileDebugKotlin testDebugUnitTest --console=plain"
+    private fun runStructuralSweep(workDir: File): List<String> {
+        val codeFiles =
+            WorkspaceDiscovery.globFiles(workDir, "**/*", respectIgnoreFiles = true, maxResults = 250)
+                .filter { it.isFile && it.length() <= 200_000L }
+                .take(80)
+        val issues = mutableListOf<String>()
+        for (file in codeFiles) {
+            val report = dev.algospider.agent.kernel.fs.InlinePostEditVerifier.verifyFile(file)
+            if (!report.passed) {
+                issues.addAll(report.diagnostics)
             }
-            "cargo.toml" in topFiles -> "Rust" to "cargo check --message-format=short"
-            "tsconfig.json" in topFiles -> "TypeScript" to "npx --no-install tsc --noEmit"
-            "package.json" in topFiles -> {
-                val pkgText = runCatching { File(workDir, "package.json").readText() }.getOrDefault("")
-                if (pkgText.contains("\"typecheck\"")) "Node/NPM" to "npm run typecheck --silent"
-                else if (pkgText.contains("\"test\"")) "Node/NPM" to "npm test --silent"
-                else "Node/JS" to "node --check $(find . -maxdepth 3 -name '*.js' -not -path './node_modules/*')"
-            }
-            "pyproject.toml" in topFiles || sampleFiles.any { it.extension.equals("py", true) } -> {
-                val hasTests = sampleFiles.any { it.name.startsWith("test_") && it.extension.equals("py", true) }
-                val cmd = if (hasTests) "python3 -m compileall -q . && pytest -q" else "python3 -m compileall -q ."
-                "Python" to cmd
-            }
-            sampleFiles.any { it.extension.lowercase() in setOf("html", "htm") } ->
-                "Web/HTML" to
-                    "python3 -c \"import glob,html.parser; [html.parser.HTMLParser().feed(open(p).read()) for p in glob.glob('**/*.html', recursive=True)]; print('HTML syntax OK')\""
-            else -> "Workspace" to "ls -la"
+            if (issues.size >= 15) break
         }
+        return issues
     }
+
+    private fun detectCheckCommand(workDir: File): Pair<String, String> =
+        ProjectDiagnosticsPlanner.detectCheckCommand(workDir)
 }

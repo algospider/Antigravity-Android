@@ -1,6 +1,7 @@
 package dev.algospider.agent.ui.missioncontrol
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Environment
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -54,6 +56,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,14 +71,18 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.algospider.agent.config.AndroidPermissionsManager
 import dev.algospider.agent.kernel.ApprovalDecision
 import dev.algospider.agent.kernel.MissionRecord
 import dev.algospider.agent.kernel.NeedsYouGate
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
 import dev.algospider.agent.workspace.LocalStoragePaths
+import dev.algospider.agent.workspace.StorageTier
 import dev.algospider.agent.workspace.WorkspaceInfo
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 enum class MissionFilter(val label: String) {
     ALL("All"),
@@ -102,8 +109,12 @@ fun MissionControlPane(
     onResolveGate: (String, ApprovalDecision) -> Unit,
     onJumpToMission: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onImportSafTree: ((Uri) -> Unit)? = null,
+    onCopyWorkspaceToNative: ((WorkspaceInfo) -> Unit)? = null,
 ) {
     val colors = LocalAntigravityColors.current
+    val context = LocalContext.current
+    val privateRoot = remember(context) { context.filesDir?.parentFile?.absolutePath }
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(MissionFilter.ALL) }
     var workspaceDialogMode by remember { mutableStateOf<Int?>(null) }
@@ -139,16 +150,16 @@ fun MissionControlPane(
                     letterSpacing = 1.2.sp,
                 )
                 Text(
-                    text = "Antigravity Studio",
+                    text = "Botix",
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.foreground,
                 )
             }
-            Surface(shape = RoundedCornerShape(8.dp), color = colors.accent, onClick = onCreateMission) {
+            Surface(shape = RoundedCornerShape(999.dp), color = colors.accent, onClick = onCreateMission) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Icon(Icons.Outlined.Add, null, tint = colors.onAccent, modifier = Modifier.size(16.dp))
                     Text(
@@ -208,6 +219,8 @@ fun MissionControlPane(
         ) {
             workspaces.forEach { ws ->
                 val selected = ws.id == activeWorkspace.id
+                val wsTier =
+                    remember(ws.path, privateRoot) { LocalStoragePaths.classifyStorageTier(ws.path, privateRoot) }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = if (selected) colors.card else colors.sidebarElevated,
@@ -231,7 +244,55 @@ fun MissionControlPane(
                             color = if (selected) colors.foreground else colors.secondaryForeground,
                             maxLines = 1,
                         )
+                        if (wsTier != StorageTier.APP_PRIVATE_POSIX) {
+                            Text(
+                                text = if (wsTier == StorageTier.RESTRICTED_ANDROID_DATA) "Restricted" else "FUSE",
+                                fontSize = 9.sp,
+                                color = colors.warning,
+                            )
+                        }
                     }
+                }
+            }
+        }
+
+        val activeTier =
+            remember(activeWorkspace.path, privateRoot) {
+                LocalStoragePaths.classifyStorageTier(activeWorkspace.path, privateRoot)
+            }
+        if (activeTier != StorageTier.APP_PRIVATE_POSIX && onCopyWorkspaceToNative != null) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(7.dp),
+                color = colors.warning.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.4f)),
+                onClick = { onCopyWorkspaceToNative(activeWorkspace) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text =
+                            if (activeTier == StorageTier.RESTRICTED_ANDROID_DATA) {
+                                "Android/data blocked by Scoped Storage"
+                            } else {
+                                "Shared /sdcard (FUSE noexec · no symlinks)"
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.foreground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "Copy to Fast POSIX",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.warning,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }
@@ -248,14 +309,14 @@ fun MissionControlPane(
                 Icon(Icons.Outlined.Search, null, tint = colors.mutedForeground, modifier = Modifier.size(16.dp))
             },
             singleLine = true,
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(14.dp),
             textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.foreground),
             colors =
                 OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = colors.card,
                     unfocusedContainerColor = colors.card,
-                    focusedBorderColor = colors.accent,
-                    unfocusedBorderColor = colors.border,
+                    focusedBorderColor = colors.accent.copy(alpha = 0.6f),
+                    unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
                 ),
             modifier = Modifier.fillMaxWidth(),
         )
@@ -318,13 +379,13 @@ fun MissionControlPane(
                 }
                 items(needsYouGates, key = { "ny_${it.gateId}" }) { gate ->
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(14.dp),
                         color = colors.card,
-                        border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.55f)),
+                        border = BorderStroke(0.75.dp, colors.warning.copy(alpha = 0.45f)),
                         onClick = { onJumpToMission(gate.missionId) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             when (gate) {
                                 is NeedsYouGate.ToolApproval -> {
                                     Text(
@@ -341,13 +402,13 @@ fun MissionControlPane(
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Surface(
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = RoundedCornerShape(999.dp),
                                             color = colors.success.copy(alpha = 0.16f),
-                                            border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
+                                            border = BorderStroke(0.75.dp, colors.success.copy(alpha = 0.45f)),
                                             onClick = { onResolveGate(gate.gateId, ApprovalDecision.ApproveOnce) },
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
@@ -365,13 +426,13 @@ fun MissionControlPane(
                                             }
                                         }
                                         Surface(
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = RoundedCornerShape(999.dp),
                                             color = colors.error.copy(alpha = 0.12f),
-                                            border = BorderStroke(1.dp, colors.error.copy(alpha = 0.4f)),
+                                            border = BorderStroke(0.75.dp, colors.error.copy(alpha = 0.4f)),
                                             onClick = { onResolveGate(gate.gateId, ApprovalDecision.Deny()) },
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
@@ -399,16 +460,16 @@ fun MissionControlPane(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Surface(
-                                        shape = RoundedCornerShape(6.dp),
+                                        shape = RoundedCornerShape(999.dp),
                                         color = colors.accentMuted,
-                                        border = BorderStroke(1.dp, colors.accent),
+                                        border = BorderStroke(0.75.dp, colors.accent.copy(alpha = 0.65f)),
                                         onClick = { onJumpToMission(gate.missionId) },
                                     ) {
                                         Text(
                                             "Reply in Mission",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = colors.accent,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                         )
                                     }
                                 }
@@ -423,9 +484,9 @@ fun MissionControlPane(
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Surface(
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = RoundedCornerShape(999.dp),
                                             color = colors.success.copy(alpha = 0.16f),
-                                            border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
+                                            border = BorderStroke(0.75.dp, colors.success.copy(alpha = 0.45f)),
                                             onClick = {
                                                 onResolveGate(
                                                     gate.gateId,
@@ -437,20 +498,20 @@ fun MissionControlPane(
                                                 "Approve & Run",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = colors.success,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                             )
                                         }
                                         Surface(
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = RoundedCornerShape(999.dp),
                                             color = colors.accentMuted,
-                                            border = BorderStroke(1.dp, colors.accent),
+                                            border = BorderStroke(0.75.dp, colors.accent.copy(alpha = 0.65f)),
                                             onClick = { onJumpToMission(gate.missionId) },
                                         ) {
                                             Text(
                                                 "Review",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = colors.accent,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                             )
                                         }
                                     }
@@ -488,14 +549,14 @@ fun MissionControlPane(
                     items(filteredMissions, key = { it.id }) { m ->
                         val active = m.id == activeMissionId
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (active) colors.card else colors.sidebar,
-                            border = if (active) BorderStroke(1.dp, colors.accent.copy(alpha = 0.7f)) else null,
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (active) colors.sidebarElevated else colors.card.copy(alpha = 0.72f),
+                            border = if (active) BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)) else null,
                             onClick = { onSelectMission(m) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -525,7 +586,7 @@ fun MissionControlPane(
                                             ApprovalMode.DEFAULT -> "Default"
                                             ApprovalMode.AUTO_EDIT -> "Auto-Edit"
                                             ApprovalMode.PLAN -> "Plan"
-                                            ApprovalMode.YOLO -> "YOLO"
+                                            ApprovalMode.YOLO -> "Autonomous"
                                         }
                                     val subtitleParts =
                                         listOfNotNull(
@@ -542,20 +603,20 @@ fun MissionControlPane(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                IconButton(onClick = { onPinMission(m) }, modifier = Modifier.size(26.dp)) {
+                                IconButton(onClick = { onPinMission(m) }, modifier = Modifier.size(36.dp)) {
                                     Icon(
                                         Icons.Outlined.PushPin,
                                         "Pin mission",
                                         tint = if (m.isPinned) colors.accent else colors.placeholder,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(15.dp),
                                     )
                                 }
-                                IconButton(onClick = { onDeleteMission(m.id) }, modifier = Modifier.size(26.dp)) {
+                                IconButton(onClick = { onDeleteMission(m.id) }, modifier = Modifier.size(36.dp)) {
                                     Icon(
                                         Icons.Outlined.DeleteOutline,
                                         "Delete mission",
                                         tint = colors.mutedForeground,
-                                        modifier = Modifier.size(14.dp),
+                                        modifier = Modifier.size(15.dp),
                                     )
                                 }
                             }
@@ -582,6 +643,13 @@ fun MissionControlPane(
                 onOpenLocalFolder(path)
                 workspaceDialogMode = null
             },
+            onImportSafTree =
+                onImportSafTree?.let { cb ->
+                    { uri ->
+                        cb(uri)
+                        workspaceDialogMode = null
+                    }
+                },
         )
     }
 }
@@ -593,6 +661,7 @@ private fun WorkspaceActionDialog(
     onCreateNew: (String, Boolean) -> Unit,
     onClone: (String) -> Unit,
     onRegisterFolder: (String) -> Unit,
+    onImportSafTree: ((Uri) -> Unit)? = null,
 ) {
     val colors = LocalAntigravityColors.current
     val context = LocalContext.current
@@ -602,6 +671,7 @@ private fun WorkspaceActionDialog(
         remember(initialMode) { mutableIntStateOf(initialMode) } // 0 = Local Storage, 1 = Git Clone, 2 = Starter
     var hasFullStorage by remember { mutableStateOf(LocalStoragePaths.hasFullStorageAccess(context)) }
     var volumes by remember { mutableStateOf(LocalStoragePaths.listStorageVolumes(context)) }
+    var preferSafCopyImport by remember { mutableStateOf(false) }
 
     val defaultRoot = Environment.getExternalStorageDirectory()
     var browsePath by remember { mutableStateOf(defaultRoot.absolutePath) }
@@ -629,16 +699,31 @@ private fun WorkspaceActionDialog(
                     )
                 }
                 val resolved = LocalStoragePaths.resolveTreeUri(context, uri)
-                if (!resolved.isNullOrBlank() && File(resolved).exists()) {
+                val directPath =
+                    resolved?.takeIf { candidate ->
+                        !preferSafCopyImport &&
+                            hasFullStorage &&
+                            File(candidate).let { it.exists() && it.canRead() } &&
+                            LocalStoragePaths.classifyStorageTier(candidate) != StorageTier.RESTRICTED_ANDROID_DATA
+                    }
+                preferSafCopyImport = false
+                if (directPath != null) {
+                    onRegisterFolder(directPath)
+                } else if (onImportSafTree != null) {
+                    onImportSafTree(uri)
+                } else if (!resolved.isNullOrBlank() && File(resolved).exists()) {
                     onRegisterFolder(resolved)
                 } else {
-                    folderError = "Could not resolve POSIX path for selected folder ($uri)"
+                    folderError = "Selected folder could not be opened directly; enable App-Private SAF import."
                 }
             }
         }
 
     val browseDir = remember(browsePath) { File(browsePath) }
-    val subdirs = remember(browsePath, hasFullStorage) { LocalStoragePaths.listSubdirectories(browseDir) }
+    val subdirs by
+        produceState(initialValue = emptyList<File>(), browsePath, hasFullStorage) {
+            value = withContext(Dispatchers.IO) { LocalStoragePaths.listSubdirectories(browseDir) }
+        }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -684,25 +769,44 @@ private fun WorkspaceActionDialog(
                             ) {
                                 Text(
                                     text =
-                                        "All-Files access lets Antigravity browse and edit projects directly in Internal Storage (/storage/emulated/0).",
+                                        "All-Files access lets Botix browse /sdcard directly, or import any folder into fast App-Private POSIX without broad permission.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.foreground,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    LocalStoragePaths.createManageStorageIntent(context)?.let { intent ->
-                                        Button(
-                                            onClick = { context.startActivity(intent) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = colors.warning),
-                                            shape = RoundedCornerShape(7.dp),
-                                        ) {
-                                            Text("Grant Storage Access", color = colors.canvas, fontSize = 12.sp)
-                                        }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            if (!AndroidPermissionsManager.openAllFilesAccessSettings(context)) {
+                                                folderError =
+                                                    "System Settings could not be opened on this device; use Import POSIX."
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = colors.warning),
+                                        shape = RoundedCornerShape(7.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = "Grant Access",
+                                            color = colors.canvas,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
                                     }
                                     OutlinedButton(
-                                        onClick = { docTreeLauncher.launch(null) },
+                                        onClick = {
+                                            preferSafCopyImport = true
+                                            docTreeLauncher.launch(null)
+                                        },
                                         shape = RoundedCornerShape(7.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) {
-                                        Text("System Picker", fontSize = 12.sp)
+                                        Text(text = "Import POSIX", fontSize = 12.sp, maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -713,7 +817,19 @@ private fun WorkspaceActionDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             OutlinedButton(
-                                onClick = { docTreeLauncher.launch(null) },
+                                onClick = {
+                                    preferSafCopyImport = true
+                                    docTreeLauncher.launch(null)
+                                },
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text("Import -> Fast POSIX", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    preferSafCopyImport = false
+                                    docTreeLauncher.launch(null)
+                                },
                                 shape = RoundedCornerShape(7.dp),
                             ) {
                                 Text("System Picker", fontSize = 11.sp)
@@ -841,14 +957,21 @@ private fun WorkspaceActionDialog(
             }
         },
         confirmButton = {
+            val canOpenDirectBrowse =
+                hasFullStorage &&
+                    LocalStoragePaths.hasStorageAccessForPath(context, browseDir.absolutePath) &&
+                    browseDir.exists() &&
+                    browseDir.isDirectory &&
+                    browseDir.canRead()
             Button(
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
                 onClick = {
                     when (mode) {
                         0 -> {
-                            if (browseDir.exists() && browseDir.isDirectory && browseDir.canRead()) {
+                            if (canOpenDirectBrowse) {
                                 onRegisterFolder(browseDir.absolutePath)
                             } else {
+                                preferSafCopyImport = !hasFullStorage
                                 docTreeLauncher.launch(null)
                             }
                         }
@@ -859,7 +982,7 @@ private fun WorkspaceActionDialog(
             ) {
                 Text(
                     when (mode) {
-                        0 -> if (hasFullStorage && browseDir.canRead()) "Open Folder" else "Pick Folder"
+                        0 -> if (canOpenDirectBrowse) "Open Folder" else "Pick Folder (SAF)"
                         1 -> "Clone Repo"
                         else -> "Create Workspace"
                     },

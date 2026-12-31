@@ -4,7 +4,9 @@ import dev.algospider.agent.terminal.pty.JNI
 import java.io.BufferedWriter
 import java.io.File
 import java.io.OutputStreamWriter
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,16 +45,44 @@ object WarmWorkerProtocol {
         return id to code
     }
 
+    internal fun isCoveredByPrivateAliases(
+        workDir: File,
+        privateDir: File?,
+        pathExists: (String) -> Boolean = { true },
+    ): Boolean {
+        val aliases = ProotCommandBuilder.collectPrivateDirAliases(privateDir?.absolutePath, pathExists = pathExists)
+        if (aliases.isEmpty()) return false
+        val candidates =
+            listOfNotNull(
+                workDir.absolutePath.trimEnd('/'),
+                runCatching { workDir.canonicalPath }.getOrNull()?.trimEnd('/'),
+            )
+        return candidates.any { candidate -> aliases.any { alias -> isSameOrChild(candidate, alias) } }
+    }
+
     /**
      * Returns true when a resident worker bound with [workerBoundWorkDir] and [privateDir] can reach [workDir] directly
      * without restarting PRoot bind mounts.
      */
-    fun coversPath(workDir: File, workerBoundWorkDir: String, privateDir: File?, storageAllowed: Boolean): Boolean {
-        val target = runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
-        if (isSameOrChild(target, workerBoundWorkDir)) return true
-        val priv = privateDir?.let { dir -> runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath } }
-        if (!priv.isNullOrEmpty() && isSameOrChild(target, priv)) return true
-        if (storageAllowed && (isSameOrChild(target, "/sdcard") || isSameOrChild(target, "/storage"))) {
+    fun coversPath(
+        workDir: File,
+        workerBoundWorkDir: String,
+        privateDir: File?,
+        storageAllowed: Boolean,
+        pathExists: (String) -> Boolean = { true },
+    ): Boolean {
+        val absTarget = workDir.absolutePath.trimEnd('/')
+        val canonTarget = runCatching { workDir.canonicalPath }.getOrNull()?.trimEnd('/') ?: absTarget
+        if (isSameOrChild(absTarget, workerBoundWorkDir) || isSameOrChild(canonTarget, workerBoundWorkDir)) {
+            return true
+        }
+        if (isCoveredByPrivateAliases(workDir, privateDir, pathExists = pathExists)) return true
+        if (
+            storageAllowed &&
+                (isSameOrChild(canonTarget, "/sdcard") ||
+                    isSameOrChild(canonTarget, "/mnt/sdcard") ||
+                    isSameOrChild(canonTarget, "/storage"))
+        ) {
             return true
         }
         return false
@@ -104,7 +134,10 @@ object WarmWorkerProtocol {
                     printf '%s\n' "${'$'}BASHPID" > "${'$'}req_dir/pid" 2>/dev/null || true
                     cwd=${'$'}(printf '%s' "${'$'}b64_cwd" | base64 -d 2>/dev/null || printf '/home')
                     (
-                        cd "${'$'}cwd" 2>/dev/null || cd /home
+                        if [ -n "${'$'}cwd" ] && ! cd "${'$'}cwd" 2>/dev/null; then
+                            printf 'antigravity: working directory not accessible in sandbox: %s\n' "${'$'}cwd" >&2
+                            exit 1
+                        fi
                         cmd=${'$'}(printf '%s' "${'$'}b64_cmd" | base64 -d 2>/dev/null)
                         eval "${'$'}cmd"
                     ) < /dev/null > "${'$'}req_dir/out" 2> "${'$'}req_dir/err"
@@ -121,9 +154,109 @@ object WarmWorkerProtocol {
 }
 
 /**
+ * Scope-keyed pool of resident Ubuntu `proot-rs` workers so concurrent subagents in separate worktrees or directories
+ * do not evict or terminate each other while executing commands.
+ */
+internal class WarmWorkerPool(
+    private val workerPoolRoot: File,
+    private val privateDir: File?,
+    private val maxWorkers: Int = 2,
+    private val processBuilderFactory: (workDir: File, guestCommand: List<String>) -> ProcessBuilder?,
+) {
+    private val poolLock = Any()
+    private val workers =
+        object : LinkedHashMap<String, ProotWarmWorker>(4, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ProotWarmWorker>): Boolean {
+                if (size > maxWorkers) {
+                    eldest.value.shutdown()
+                    return true
+                }
+                return false
+            }
+        }
+
+    @Volatile
+    var lastBootError: String? = null
+        private set
+
+    fun invalidate() {
+        synchronized(poolLock) { workers.values.forEach { it.invalidate() } }
+    }
+
+    fun shutdown() {
+        synchronized(poolLock) {
+            workers.values.forEach { it.shutdown() }
+            workers.clear()
+        }
+    }
+
+    suspend fun tryExecute(
+        command: String,
+        workDir: File,
+        timeoutSeconds: Long,
+        seccompFast: Boolean,
+        gpuEnabled: Boolean,
+        storageAllowed: Boolean,
+        onOutputLine: (suspend (String) -> Unit)?,
+        scope: CoroutineScope,
+    ): ShellResult? {
+        val canonical = runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
+        val scopeKey = resolveScopeKey(workDir, canonical, privateDir, storageAllowed)
+        val worker =
+            synchronized(poolLock) {
+                workers.getOrPut(scopeKey) {
+                    ProotWarmWorker(
+                        workerRootDir = File(workerPoolRoot, shortHash(scopeKey)),
+                        privateDir = privateDir,
+                        processBuilderFactory = processBuilderFactory,
+                    )
+                }
+            }
+        val result =
+            worker.tryExecute(
+                command = command,
+                workDir = workDir,
+                timeoutSeconds = timeoutSeconds,
+                seccompFast = seccompFast,
+                gpuEnabled = gpuEnabled,
+                storageAllowed = storageAllowed,
+                onOutputLine = onOutputLine,
+                scope = scope,
+            )
+        worker.lastBootError?.let { lastBootError = it }
+        return result
+    }
+
+    private fun resolveScopeKey(
+        workDir: File,
+        canonicalPath: String,
+        privateDir: File?,
+        storageAllowed: Boolean,
+    ): String {
+        if (WarmWorkerProtocol.isCoveredByPrivateAliases(workDir, privateDir)) {
+            return "private"
+        }
+        if (
+            storageAllowed &&
+                (canonicalPath.startsWith("/sdcard") ||
+                    canonicalPath.startsWith("/mnt/sdcard") ||
+                    canonicalPath.startsWith("/storage"))
+        ) {
+            return "shared"
+        }
+        return "ext:$canonicalPath"
+    }
+
+    private fun shortHash(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
+        return digest.take(6).joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
  * Supervises one persistent warm Ubuntu `proot-rs` bash worker for fast agent/runner command execution without
- * per-invocation PRoot startup overhead. Falls back cleanly (`null`) whenever warm dispatch is unavailable or unhealthy
- * so callers transparently use one-shot processes.
+ * per-invocation PRoot startup overhead. Uses incremental [RandomAccessFile] offset reads, bounded head+tail output
+ * materialization, and cooldown-based health recovery instead of permanent lockouts.
  */
 internal class ProotWarmWorker(
     private val workerRootDir: File,
@@ -141,17 +274,19 @@ internal class ProotWarmWorker(
     private val stdinLock = Any()
     private val requestSeq = AtomicLong(0L)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Int>>()
+    private val consecutiveFailures = AtomicInteger(0)
 
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var signature: EnvSignature? = null
-    @Volatile private var unhealthy = false
+    @Volatile private var unhealthyUntilMs = 0L
     @Volatile
     var lastBootError: String? = null
         private set
 
     fun invalidate() {
-        unhealthy = false
+        unhealthyUntilMs = 0L
+        consecutiveFailures.set(0)
         shutdownInternal()
     }
 
@@ -169,7 +304,7 @@ internal class ProotWarmWorker(
         onOutputLine: (suspend (String) -> Unit)?,
         scope: CoroutineScope,
     ): ShellResult? {
-        if (unhealthy) return null
+        if (System.currentTimeMillis() < unhealthyUntilMs) return null
         val ready = ensureStarted(workDir, seccompFast, gpuEnabled, storageAllowed) ?: return null
         if (!ready) return null
 
@@ -182,7 +317,9 @@ internal class ProotWarmWorker(
         val doneDeferred = CompletableDeferred<Int>()
         pending[reqId] = doneDeferred
 
-        val cwdPath = runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
+        val cwdPath =
+            workDir.absolutePath.takeIf { File(it).exists() }
+                ?: runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
         val line = WarmWorkerProtocol.formatDispatchLine(reqId, cwdPath, command)
 
         val dispatched =
@@ -207,8 +344,8 @@ internal class ProotWarmWorker(
             return null
         }
 
-        val outOffset = AtomicInteger(0)
-        val errOffset = AtomicInteger(0)
+        val outOffset = AtomicLong(0L)
+        val errOffset = AtomicLong(0L)
         val pumpJob =
             if (onOutputLine != null) {
                 scope.launch(Dispatchers.IO) {
@@ -236,7 +373,6 @@ internal class ProotWarmWorker(
                 }
                 runCatching { JNI.sendSignal(subPid, 9) }
             }
-            // Wait briefly for killed subshell to flush exit state before closing files
             withTimeoutOrNull(350L) { while (!rcFile.exists()) delay(25) }
         }
 
@@ -246,12 +382,8 @@ internal class ProotWarmWorker(
             emitDeltaLines(errFile, errOffset, onOutputLine, flushPartial = true)
         }
 
-        val outText =
-            TerminalTelemetry.stripAnsi(runCatching { outFile.takeIf { it.isFile }?.readText() }.getOrNull().orEmpty())
-                .trimEnd()
-        val errText =
-            TerminalTelemetry.stripAnsi(runCatching { errFile.takeIf { it.isFile }?.readText() }.getOrNull().orEmpty())
-                .trimEnd()
+        val outText = HeadTailOutputBuffer.readFileBounded(outFile)
+        val errText = HeadTailOutputBuffer.readFileBounded(errFile)
         val finalRc =
             completionCode
                 ?: runCatching { rcFile.takeIf { it.isFile }?.readText()?.trim()?.toIntOrNull() }.getOrNull()
@@ -268,21 +400,42 @@ internal class ProotWarmWorker(
 
     private suspend fun emitDeltaLines(
         file: File,
-        offset: AtomicInteger,
+        offset: AtomicLong,
         onOutputLine: suspend (String) -> Unit,
         flushPartial: Boolean = false,
     ) {
         if (!file.isFile) return
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
         val prev = offset.get()
-        if (bytes.size <= prev) return
-        val chunk = String(bytes, prev, bytes.size - prev, StandardCharsets.UTF_8)
-        val cut = if (flushPartial) chunk.length - 1 else chunk.lastIndexOf('\n')
-        if (cut < 0) return
-        val completeChunk = chunk.substring(0, cut + 1)
-        offset.addAndGet(completeChunk.toByteArray(StandardCharsets.UTF_8).size)
+        val length = file.length()
+        if (length <= prev) return
+
+        val available = (length - prev).coerceAtMost(64L * 1024L).toInt()
+        val buf = ByteArray(available)
+        val bytesRead =
+            runCatching {
+                    RandomAccessFile(file, "r").use { raf ->
+                        raf.seek(prev)
+                        raf.read(buf)
+                    }
+                }
+                .getOrDefault(0)
+        if (bytesRead <= 0) return
+
+        val cutIdx =
+            if (flushPartial) {
+                bytesRead - 1
+            } else {
+                var idx = bytesRead - 1
+                while (idx >= 0 && buf[idx] != '\n'.code.toByte()) idx--
+                idx
+            }
+        if (cutIdx < 0) return
+
+        val advance = cutIdx + 1
+        offset.addAndGet(advance.toLong())
+        val rawChunk = String(buf, 0, advance, StandardCharsets.UTF_8)
         val clean =
-            completeChunk.lines().map { TerminalTelemetry.stripAnsi(it) }.filter { it.isNotEmpty() }.joinToString("\n")
+            rawChunk.lines().map { TerminalTelemetry.stripAnsi(it) }.filter { it.isNotEmpty() }.joinToString("\n")
         if (clean.isNotEmpty()) {
             onOutputLine(clean)
         }
@@ -295,6 +448,7 @@ internal class ProotWarmWorker(
         storageAllowed: Boolean,
     ): Boolean? =
         lifecycleMutex.withLock {
+            if (System.currentTimeMillis() < unhealthyUntilMs) return@withLock false
             val currentProc = process
             val currentSig = signature
             val canonicalWorkDir = runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
@@ -348,7 +502,6 @@ internal class ProotWarmWorker(
                                 }
                             }
                             readyDeferred.complete(false)
-                            // Fail any still-waiting commands if worker exits mid-flight
                             pending.keys.toList().forEach { id -> pending.remove(id)?.complete(-1) }
                         },
                         "antigravity-proot-warm-stdout",
@@ -378,10 +531,14 @@ internal class ProotWarmWorker(
                 stdoutReader.interrupt()
                 runCatching { spawned.destroyForcibly() }
                 lastBootError = errBuf.toString().trim().ifEmpty { "Worker exited or timed out during startup" }
-                unhealthy = true
+                val failures = consecutiveFailures.incrementAndGet()
+                val cooldownMs = if (failures <= 1) 20_000L else 60_000L
+                unhealthyUntilMs = System.currentTimeMillis() + cooldownMs
                 return@withLock false
             }
 
+            consecutiveFailures.set(0)
+            unhealthyUntilMs = 0L
             synchronized(stdinLock) {
                 process = spawned
                 writer = BufferedWriter(OutputStreamWriter(spawned.outputStream, StandardCharsets.UTF_8))

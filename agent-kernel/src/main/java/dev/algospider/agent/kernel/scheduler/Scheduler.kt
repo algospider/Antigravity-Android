@@ -10,6 +10,7 @@ import dev.algospider.agent.kernel.tools.ToolExecutionContext
 import dev.algospider.agent.kernel.tools.ToolExecutionResult
 import dev.algospider.agent.kernel.tools.ToolInvocation
 import dev.algospider.agent.kernel.tools.ToolRegistry
+import dev.algospider.agent.kernel.tools.truncateWithNotice
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -62,7 +63,7 @@ sealed interface SchedulerEvent {
 }
 
 /**
- * Port of gemini-cli `Scheduler` (`packages/core/src/scheduler/scheduler.ts`):
+ * Tool execution scheduler:
  * 1. Resolves each requested tool call into a validated [ToolInvocation].
  * 2. Batches contiguous parallelizable invocations (`isParallelizable && !waitForPrevious`) together while preserving
  *    sequential ordering for edits, shell runs, or explicit `wait_for_previous`.
@@ -78,6 +79,7 @@ class Scheduler(
         val request: PendingToolCall,
         val invocation: ToolInvocation?,
         val validationError: String? = null,
+        val repairNote: String? = null,
     )
 
     suspend fun scheduleAll(
@@ -89,23 +91,40 @@ class Scheduler(
         if (calls.isEmpty()) return emptyList()
 
         val prepared =
-            calls.map { req ->
-                val decl = toolRegistry.getTool(req.toolName)
+            calls.map { rawReq ->
+                val repaired = ToolInputRepairer.repair(rawReq, toolRegistry)
+                val req = repaired.call
+                val decl = repaired.resolvedTool
                 when {
                     decl == null ->
-                        PreparedCall(req, null, "Unknown tool '${req.toolName}'. Check declared tool names.")
+                        PreparedCall(
+                            req,
+                            null,
+                            "Unknown tool '${rawReq.toolName}'. Check declared tool names.",
+                            repaired.note,
+                        )
                     req.parseError != null ->
-                        PreparedCall(req, null, "Invalid arguments for '${req.toolName}': ${req.parseError}")
+                        PreparedCall(
+                            req,
+                            null,
+                            "Invalid arguments for '${req.toolName}': ${req.parseError}",
+                            repaired.note,
+                        )
                     else -> {
                         val reqErr = ToolRegistry.validateRequiredArgs(decl, req.parsedArgs)
                         if (reqErr != null) {
-                            PreparedCall(req, null, reqErr)
+                            PreparedCall(req, null, reqErr, repaired.note)
                         } else {
                             val inv = runCatching { decl.createInvocation(req.parsedArgs, context) }
                             inv.fold(
-                                onSuccess = { PreparedCall(req, it, null) },
+                                onSuccess = { PreparedCall(req, it, null, repaired.note) },
                                 onFailure = {
-                                    PreparedCall(req, null, "Invalid arguments for '${req.toolName}': ${it.message}")
+                                    PreparedCall(
+                                        req,
+                                        null,
+                                        "Invalid arguments for '${req.toolName}': ${it.message}",
+                                        repaired.note,
+                                    )
                                 },
                             )
                         }
@@ -323,9 +342,12 @@ class Scheduler(
         val uiStatus = if (execResult.isError) ToolStepStatus.ERROR else ToolStepStatus.COMPLETED
         val rawOutput = execResult.llmContent.ifBlank { execResult.displayMarkdown }
         val spillOutcome = context.spillService?.maybeSpill(req.callId, req.toolName, rawOutput)
+        val baseModelText = spillOutcome?.modelText ?: rawOutput.truncateWithNotice(48_000)
+        val note = item.repairNote?.takeIf { it.isNotBlank() }
+        val finalModelText = if (note != null) "$note\n$baseModelText" else baseModelText
         val modelResult =
-            if (spillOutcome?.spilledFile != null) {
-                execResult.copy(llmContent = spillOutcome.modelText)
+            if (finalModelText != execResult.llmContent) {
+                execResult.copy(llmContent = finalModelText)
             } else {
                 execResult
             }
@@ -363,24 +385,32 @@ class Scheduler(
         )
     }
 
-    private fun buildToolSummary(title: String, rawOutput: String): String {
-        val meaningful =
-            rawOutput
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { line ->
-                    line.isNotEmpty() &&
-                        line != "Output:" &&
-                        line != "Error:" &&
-                        !line.startsWith("<untrusted_context") &&
-                        !line.startsWith("</untrusted_context") &&
-                        !line.startsWith("```")
-                }
-        return when {
-            meaningful.isNullOrBlank() -> title
-            title.isBlank() -> meaningful.take(140)
-            meaningful.startsWith(title, ignoreCase = true) -> meaningful.take(140)
-            else -> "$title · $meaningful".take(140)
+    internal companion object {
+        internal fun buildToolSummary(title: String, rawOutput: String): String {
+            val candidates =
+                rawOutput
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { line ->
+                        line.isNotEmpty() &&
+                            line != "(empty)" &&
+                            line != "Output:" &&
+                            line != "Error:" &&
+                            !line.startsWith("<untrusted_context") &&
+                            !line.startsWith("</untrusted_context") &&
+                            !line.startsWith("```")
+                    }
+                    .toList()
+            val meaningful =
+                candidates.firstOrNull { line ->
+                    !line.startsWith("Exit Code:", ignoreCase = true) && !line.startsWith("Command:", ignoreCase = true)
+                } ?: candidates.firstOrNull()
+            return when {
+                meaningful.isNullOrBlank() -> title
+                title.isBlank() -> meaningful.take(140)
+                meaningful.startsWith(title, ignoreCase = true) -> meaningful.take(140)
+                else -> "$title · $meaningful".take(140)
+            }
         }
     }
 }

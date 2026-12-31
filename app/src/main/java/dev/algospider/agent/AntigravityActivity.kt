@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
@@ -58,7 +57,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -76,6 +74,7 @@ import dev.algospider.agent.ui.setup.SetupGuideSheet
 import dev.algospider.agent.ui.setup.SetupGuideStep
 import dev.algospider.agent.ui.theme.AntigravityTheme
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
+import dev.algospider.agent.ui.theme.rememberWindowWidthDp
 import dev.algospider.agent.ui.workbench.BrowserWorkbench
 import dev.algospider.agent.ui.workbench.CodeAndGitWorkbench
 import dev.algospider.agent.ui.workbench.TerminalWorkbench
@@ -124,18 +123,16 @@ class AntigravityActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
 
-            AntigravityTheme(themeMode = config.themeMode) { AntigravityStudioRoot(coordinator = coordinator) }
+            AntigravityTheme(themeMode = config.themeMode, themePalette = config.themePalette) {
+                AntigravityStudioRoot(coordinator = coordinator)
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
         val intent = Intent(this, TerminalSessionService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { startForegroundService(intent) }
-        } else {
-            runCatching { startService(intent) }
-        }
+        runCatching { startForegroundService(intent) }
         serviceBound = bindService(intent, terminalServiceConnection, Context.BIND_AUTO_CREATE)
     }
 
@@ -195,8 +192,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val isDesktopLayout = screenWidthDp >= 720
+    val isDesktopLayout = rememberWindowWidthDp() >= 720.dp
 
     val workspaces by coordinator.workspaceStore.workspaces.collectAsState()
     val activeWorkspace by coordinator.workspaceStore.activeWorkspace.collectAsState()
@@ -273,6 +269,14 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                 coordinator.registerLocalPath(path)
                 if (!isDesktopLayout) scope.launch { drawerState.close() }
             },
+            onImportSafTree = { uri ->
+                coordinator.importSafFolderAsWorkspace(context, uri)
+                if (!isDesktopLayout) scope.launch { drawerState.close() }
+            },
+            onCopyWorkspaceToNative = { ws ->
+                coordinator.copySharedWorkspaceToNative(ws)
+                if (!isDesktopLayout) scope.launch { drawerState.close() }
+            },
             onCreateMission = {
                 coordinator.createNewMission()
                 if (!isDesktopLayout) scope.launch { drawerState.close() }
@@ -296,7 +300,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
             Column(modifier = Modifier.fillMaxSize()) {
                 StudioTopBar(
                     workspaceName = activeWorkspace.name,
-                    missionTitle = activeMission?.title ?: "Antigravity Mission",
+                    missionTitle = activeMission?.title ?: "Botix Mission",
                     missionStatus = activeMission?.statusLabel ?: "Idle",
                     isRunning = activeMission?.isRunning == true,
                     runningMissionsCount = runningMissionsCount,
@@ -412,7 +416,7 @@ private fun AntigravityStudioRoot(coordinator: StudioCoordinator) {
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.foreground,
                         )
-                        IconButton(onClick = coordinator::clearToastBanner, modifier = Modifier.size(20.dp)) {
+                        IconButton(onClick = coordinator::clearToastBanner, modifier = Modifier.size(48.dp)) {
                             Icon(
                                 imageVector = Icons.Outlined.Close,
                                 contentDescription = "Dismiss",

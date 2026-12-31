@@ -220,10 +220,17 @@ class GeminiKernelIntegrationTest {
             delay(40)
         }
 
-        assertThat(requests.size).isAtLeast(3)
-        val thirdReqMessages = requests[2]
+        // Turn 1 GoalReviewer (requests[2]) serializes tool history as plain text (no orphan UIMessagePart.Tool),
+        // while Turn 2's agent stream request (requests.last()) preserves full UIMessagePart.Tool history.
+        val reviewerReq = requests[2]
+        assertThat(reviewerReq.any { m -> m.parts.any { p -> p is UIMessagePart.Tool } }).isFalse()
+        val reviewerReqText =
+            reviewerReq.flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        assertThat(reviewerReqText).contains("[ToolResult read_file:")
+
+        val turn2AgentReq = requests.last()
         val hasToolHistory =
-            thirdReqMessages.any { msg -> msg.parts.any { p -> p is UIMessagePart.Tool && p.toolName == "read_file" } }
+            turn2AgentReq.any { msg -> msg.parts.any { p -> p is UIMessagePart.Tool && p.toolName == "read_file" } }
         assertThat(hasToolHistory).isTrue()
     }
 
@@ -458,15 +465,19 @@ class GeminiKernelIntegrationTest {
             delay(40)
         }
 
-        val toolResponseText =
+        val agentToolResponseText =
             requests
-                .last()
+                .last { msgs -> msgs.any { m -> m.parts.any { p -> p is UIMessagePart.Tool } } }
                 .flatMap { it.parts }
                 .filterIsInstance<UIMessagePart.Tool>()
                 .flatMap { it.output.orEmpty() }
                 .filterIsInstance<UIMessagePart.Text>()
                 .joinToString("\n") { it.text }
-        assertThat(toolResponseText).contains("UNIQUE_ARCHIVE_TOKEN_987")
+        assertThat(agentToolResponseText).contains("UNIQUE_ARCHIVE_TOKEN_987")
+        val reviewerToolPlainText =
+            requests.last().flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        assertThat(reviewerToolPlainText).contains("[ToolResult read_earlier:")
+        assertThat(reviewerToolPlainText).contains("UNIQUE_ARCHIVE_TOKEN_987")
     }
 
     @Test
@@ -627,6 +638,187 @@ class GeminiKernelIntegrationTest {
             assertThat(File(ws, "Alpha.kt").readText()).contains("fun b() = 42")
             assertThat(File(ws, "Beta.kt").readText()).contains("val beta = true")
         }
+
+    @Test
+    fun `background subagent returns immediately injects completion notice and supports status check`() = runBlocking {
+        val ws = tempFolder.newFolder("ws_bg")
+        val repoDir = tempFolder.newFolder("repo_bg")
+        File(ws, "README.md").writeText("Background probe content")
+        val parentCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val childCalls = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val (kernel, repo, requests) =
+            buildHarness(ws, repoDir) { _, messages ->
+                val systemText =
+                    messages
+                        .filter { it.role == MessageRole.SYSTEM }
+                        .flatMap { it.parts }
+                        .filterIsInstance<UIMessagePart.Text>()
+                        .joinToString("\n") { it.text }
+                val isChild = systemText.contains("ALWAYS call `complete_task`")
+                if (isChild) {
+                    when (childCalls.getAndIncrement()) {
+                        0 ->
+                            listOf(
+                                UIMessagePart.Tool(
+                                    toolCallId = "bg_done",
+                                    toolName = "complete_task",
+                                    input = """{"report":"BACKGROUND_REPORT_777"}""",
+                                )
+                            )
+                        else -> listOf(UIMessagePart.Text("child finished"))
+                    }
+                } else {
+                    when (parentCalls.getAndIncrement()) {
+                        0 ->
+                            listOf(
+                                UIMessagePart.Tool(
+                                    toolCallId = "bg_delegate",
+                                    toolName = "delegate_to_agent",
+                                    input =
+                                        """{"agent_name":"codebase_investigator","prompt":"Inspect README","run_in_background":true,"description":"README probe"}""",
+                                )
+                            )
+                        1 ->
+                            listOf(
+                                UIMessagePart.Tool(
+                                    toolCallId = "bg_check",
+                                    toolName = "check_subagent_task",
+                                    input = "{}",
+                                )
+                            )
+                        else -> listOf(UIMessagePart.Text("Background task launched and checked."))
+                    }
+                }
+            }
+
+        val mission = repo.createMission("w1", "Background Subagent")
+        kernel.startTurn(mission.id, "Start background work", emptyList(), emptyList(), runCfg())
+        repeat(120) {
+            val cur = repo.getMission(mission.id)
+            if (cur?.isRunning == false && cur.statusLabel == "Completed") return@repeat
+            delay(40)
+        }
+        assertThat(repo.getMission(mission.id)!!.statusLabel).isEqualTo("Completed")
+
+        val firstTurnToolOutputs =
+            requests
+                .flatten()
+                .flatMap { it.parts }
+                .filterIsInstance<UIMessagePart.Tool>()
+                .flatMap { it.output.orEmpty() }
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+        assertThat(firstTurnToolOutputs).contains("started in background")
+        assertThat(firstTurnToolOutputs).contains("bg_")
+        assertThat(firstTurnToolOutputs).contains("README probe")
+
+        delay(300)
+        kernel.startTurn(mission.id, "Check background result", emptyList(), emptyList(), runCfg())
+        repeat(120) {
+            val cur = repo.getMission(mission.id)
+            val narratives = cur?.timeline.orEmpty().filterIsInstance<TimelineEntry.NarrativeEntry>()
+            if (cur?.isRunning == false && narratives.size >= 2) return@repeat
+            delay(40)
+        }
+        val laterText =
+            requests.last().flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        assertThat(laterText).contains("background-result")
+        assertThat(laterText).contains("BACKGROUND_REPORT_777")
+        assertThat(laterText).contains("README probe")
+    }
+
+    @Test
+    fun `mid-session instruction edits are injected as delta notice on the next turn`() = runBlocking {
+        val ws = tempFolder.newFolder("ws_instr_delta")
+        val repoDir = tempFolder.newFolder("repo_instr_delta")
+        val agents = File(ws, "AGENTS.md").apply { writeText("Initial rule RULE_V1\n") }
+
+        val (kernel, repo, requests) =
+            buildHarness(ws, repoDir) { idx, _ -> listOf(UIMessagePart.Text("Turn $idx completed.")) }
+
+        val mission = repo.createMission("w1", "Instruction Delta")
+        kernel.startTurn(mission.id, "First prompt", emptyList(), emptyList(), runCfg())
+        repeat(80) {
+            val cur = repo.getMission(mission.id)
+            if (cur?.isRunning == false && cur.timeline.any { it is TimelineEntry.NarrativeEntry }) return@repeat
+            delay(40)
+        }
+        val beforeCount = requests.size
+        assertThat(beforeCount).isAtLeast(1)
+
+        agents.writeText("Initial rule RULE_V2_UPDATE\nExtra rule\n")
+        kernel.startTurn(mission.id, "Second prompt", emptyList(), emptyList(), runCfg())
+        repeat(80) {
+            val cur = repo.getMission(mission.id)
+            val narratives = cur?.timeline.orEmpty().filterIsInstance<TimelineEntry.NarrativeEntry>()
+            if (cur?.isRunning == false && narratives.size >= 2) return@repeat
+            delay(40)
+        }
+
+        val secondTurnText =
+            requests
+                .drop(beforeCount)
+                .last()
+                .flatMap { it.parts }
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+        assertThat(secondTurnText).contains("instruction_update")
+        assertThat(secondTurnText).contains("RULE_V2_UPDATE")
+        assertThat(secondTurnText).contains("The instructions")
+    }
+
+    @Test
+    fun `second compression updates the existing checkpoint in place`() = runBlocking {
+        val ws = tempFolder.newFolder("ws_comp_update")
+        val repoDir = tempFolder.newFolder("repo_comp_update")
+
+        val (kernel, repo, requests) =
+            buildHarness(ws, repoDir) { idx, _ ->
+                listOf(UIMessagePart.Text("Step $idx completed with durable facts."))
+            }
+
+        val mission = repo.createMission("w1", "Checkpoint Update")
+        kernel.startTurn(mission.id, "Establish goal ALPHA_TOKEN_111", emptyList(), emptyList(), runCfg())
+        repeat(80) {
+            val cur = repo.getMission(mission.id)
+            if (cur?.isRunning == false && cur.timeline.any { it is TimelineEntry.NarrativeEntry }) return@repeat
+            delay(40)
+        }
+        kernel.startTurn(mission.id, "Continue phase two BETA_TOKEN_222", emptyList(), emptyList(), runCfg())
+        repeat(80) {
+            val cur = repo.getMission(mission.id)
+            val narratives = cur?.timeline.orEmpty().filterIsInstance<TimelineEntry.NarrativeEntry>()
+            if (cur?.isRunning == false && narratives.size >= 2) return@repeat
+            delay(40)
+        }
+        assertThat(kernel.compressMissionContext(mission.id)).isTrue()
+
+        kernel.startTurn(mission.id, "Continue phase three", emptyList(), emptyList(), runCfg())
+        repeat(80) {
+            val cur = repo.getMission(mission.id)
+            val narratives = cur?.timeline.orEmpty().filterIsInstance<TimelineEntry.NarrativeEntry>()
+            if (cur?.isRunning == false && narratives.size >= 3) return@repeat
+            delay(40)
+        }
+        assertThat(kernel.compressMissionContext(mission.id)).isTrue()
+
+        val updateRequest =
+            requests.lastOrNull { req ->
+                req.filter { it.role == MessageRole.SYSTEM }
+                    .flatMap { it.parts }
+                    .filterIsInstance<UIMessagePart.Text>()
+                    .joinToString("\n") { it.text }
+                    .contains("CHECKPOINT UPDATE MODE")
+            }
+        assertThat(updateRequest).isNotNull()
+        val updateText =
+            updateRequest!!.flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        assertThat(updateText).contains("PREVIOUS CHECKPOINT")
+        assertThat(updateText).contains("Condensed state")
+        assertThat(repo.getMission(mission.id)!!.timeline.count { it is TimelineEntry.ContextCompressedEntry })
+            .isEqualTo(2)
+    }
 
     @Test
     fun `max tokens finish reason triggers seamless auto-continuation without truncation`() = runBlocking {

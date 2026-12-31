@@ -24,6 +24,7 @@ data class Model(
     val providerOverwrite: ProviderSetting? = null,
     val contextWindow: Int = 128_000,
     val maxOutputTokens: Int = 8_192,
+    val isFree: Boolean = false,
 )
 
 @Serializable

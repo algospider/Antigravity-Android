@@ -6,7 +6,6 @@ import android.util.Log
 import dev.algospider.agent.llm.core.MessageRole
 import dev.algospider.agent.llm.core.ProviderUrlNormalizer
 import dev.algospider.agent.llm.core.ReasoningLevel
-import dev.algospider.agent.llm.core.TokenUsage
 import dev.algospider.agent.llm.models.MessageChunk
 import dev.algospider.agent.llm.models.UIMessage
 import dev.algospider.agent.llm.models.UIMessageAnnotation
@@ -14,13 +13,13 @@ import dev.algospider.agent.llm.models.UIMessageChoice
 import dev.algospider.agent.llm.models.UIMessagePart
 import dev.algospider.agent.llm.models.encodeBase64
 import dev.algospider.agent.llm.providers.Modality
-import dev.algospider.agent.llm.providers.Model
 import dev.algospider.agent.llm.providers.ModelAbility
 import dev.algospider.agent.llm.providers.ProviderSetting
 import dev.algospider.agent.llm.providers.TextGenerationParams
 import dev.algospider.agent.llm.providers.mergeCustomBody
 import dev.algospider.agent.llm.providers.providers.PartGroup
 import dev.algospider.agent.llm.providers.providers.groupPartsByToolBoundary
+import dev.algospider.agent.llm.providers.providers.shared.SseStreamRunner
 import dev.algospider.agent.llm.providers.registry.ModelRegistry
 import dev.algospider.agent.llm.providers.toHeaders
 import dev.algospider.agent.llm.streaming.KeyRoulette
@@ -33,9 +32,7 @@ import dev.algospider.agent.llm.streaming.jsonPrimitiveOrNull
 import dev.algospider.agent.llm.streaming.parseErrorDetail
 import kotlin.uuid.ExperimentalUuidApi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.Clock
 import kotlinx.serialization.json.JsonArray
@@ -59,10 +56,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.sse.EventSource
-import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 
 private const val TAG = "ChatCompletionsAPI"
 
@@ -116,7 +109,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
 
                 val message = choice["message"]?.jsonObjectOrNull ?: throw Exception("message is null")
                 val finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-                val usage = parseTokenUsage(bodyJson["usage"] as? JsonObject)
+                val usage = OpenAiCommon.parseChatCompletionsUsage(bodyJson["usage"] as? JsonObject)
 
                 return@withContext MessageChunk(
                     id = id,
@@ -140,129 +133,92 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
-    ): Flow<MessageChunk> = callbackFlow {
+    ): Flow<MessageChunk> {
         val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
         val apiKey = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
-        val factory = EventSources.createFactory(client)
-        var activeEventSource: EventSource? = null
-        var emittedAnyChunk = false
-
-        fun startAttempt(compatLevel: Int) {
-            val requestBody =
-                buildChatCompletionRequest(
-                    messages = messages,
-                    params = params,
-                    providerSetting = providerSetting,
-                    stream = true,
-                    compatStripLevel = compatLevel,
-                )
-            val reqBuilder =
-                Request.Builder()
-                    .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
-                    .headers(params.customHeaders.toHeaders())
-                    .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-                    .addHeader("Content-Type", "application/json")
-                    .configureReferHeaders(normalizedBaseUrl)
-            if (apiKey.isNotBlank()) {
-                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-            }
-            val request = reqBuilder.build()
-            Log.i(TAG, "streamText(compat=$compatLevel): ${json.encodeToString(requestBody)}")
-
-            val listener =
-                object : EventSourceListener() {
-                    override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                        if (data.trim() == "[DONE]") {
-                            close()
-                            return
+        return SseStreamRunner.runWithCompatRetries(
+            client = client,
+            maxCompatLevel = 2,
+            providerIdForCooldown = providerSetting.id.toString(),
+            apiKeyUsed = apiKey,
+            buildRequest = { compatLevel ->
+                val requestBody =
+                    buildChatCompletionRequest(
+                        messages = messages,
+                        params = params,
+                        providerSetting = providerSetting,
+                        stream = true,
+                        compatStripLevel = compatLevel,
+                    )
+                val reqBuilder =
+                    Request.Builder()
+                        .url("$normalizedBaseUrl${providerSetting.chatCompletionsPath}")
+                        .headers(params.customHeaders.toHeaders())
+                        .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
+                        .configureReferHeaders(normalizedBaseUrl)
+                if (apiKey.isNotBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+                }
+                reqBuilder.build()
+            },
+            onSseEvent = { compatLevel, emittedAnyChunk, _, _, data, emitChunk, complete, retryCompat, fail ->
+                if (data.trim() == "[DONE]") {
+                    complete()
+                    return@runWithCompatRetries
+                }
+                val lines = data.trim().split("\n").filter { it.isNotBlank() }
+                for (rawLine in lines) {
+                    val cleanJson = rawLine.removePrefix("data:").trim()
+                    if (cleanJson.isEmpty() || cleanJson == "[DONE]") continue
+                    val root =
+                        runCatching { json.parseToJsonElement(cleanJson).jsonObjectOrNull }.getOrNull() ?: continue
+                    if (root["error"] != null) {
+                        val streamErr = root["error"]!!.parseErrorDetail()
+                        val msg = streamErr.message.orEmpty()
+                        if (!emittedAnyChunk && compatLevel < 2 && shouldRetryWithCompatStrip(msg)) {
+                            retryCompat(streamErr)
+                            return@runWithCompatRetries
                         }
-                        data
-                            .trim()
-                            .split("\n")
-                            .filter { it.isNotBlank() }
-                            .forEach { rawLine ->
-                                val cleanJson = rawLine.removePrefix("data:").trim()
-                                if (cleanJson.isEmpty() || cleanJson == "[DONE]") return@forEach
-                                val root =
-                                    runCatching { json.parseToJsonElement(cleanJson).jsonObjectOrNull }.getOrNull()
-                                        ?: return@forEach
-                                if (root["error"] != null) {
-                                    val streamErr = root["error"]!!.parseErrorDetail()
-                                    val msg = streamErr.message.orEmpty()
-                                    if (!emittedAnyChunk && compatLevel < 2 && shouldRetryWithCompatStrip(msg)) {
-                                        runCatching { eventSource.cancel() }
-                                        startAttempt(compatLevel + 1)
-                                        return
-                                    }
-                                    close(streamErr)
-                                    return
-                                }
-                                val chunkId = root["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                                val model = root["model"]?.jsonPrimitive?.contentOrNull ?: ""
-                                val choices = root["choices"]?.jsonArrayOrNull ?: JsonArray(emptyList())
-                                val choiceList = buildList {
-                                    if (choices.isNotEmpty()) {
-                                        val choice = choices[0].jsonObjectOrNull ?: return@buildList
-                                        val message =
-                                            choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull
-                                        val finishReason =
-                                            choice["finish_reason"]?.jsonPrimitive?.contentOrNull
-                                                ?: if (message == null) null else "unknown"
-                                        if (message != null || finishReason != null) {
-                                            add(
-                                                UIMessageChoice(
-                                                    index = 0,
-                                                    delta =
-                                                        if (message != null) parseMessage(message)
-                                                        else
-                                                            UIMessage(
-                                                                role = MessageRole.ASSISTANT,
-                                                                parts = emptyList(),
-                                                            ),
-                                                    message = null,
-                                                    finishReason = finishReason,
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                                val usage = parseTokenUsage(root["usage"] as? JsonObject)
-                                if (choiceList.isNotEmpty() || usage != null) {
-                                    emittedAnyChunk = true
-                                    trySend(
-                                        MessageChunk(id = chunkId, model = model, choices = choiceList, usage = usage)
+                        fail(streamErr)
+                        return@runWithCompatRetries
+                    }
+                    val chunkId = root["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val model = root["model"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val choices = root["choices"]?.jsonArrayOrNull ?: JsonArray(emptyList())
+                    val choiceList = buildList {
+                        if (choices.isNotEmpty()) {
+                            val choice = choices[0].jsonObjectOrNull ?: return@buildList
+                            val message = choice["delta"]?.jsonObjectOrNull ?: choice["message"]?.jsonObjectOrNull
+                            val finishReason =
+                                choice["finish_reason"]?.jsonPrimitive?.contentOrNull
+                                    ?: if (message == null) null else "unknown"
+                            if (message != null || finishReason != null) {
+                                add(
+                                    UIMessageChoice(
+                                        index = 0,
+                                        delta =
+                                            if (message != null) parseMessage(message)
+                                            else UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()),
+                                        message = null,
+                                        finishReason = finishReason,
                                     )
-                                }
+                                )
                             }
-                    }
-
-                    override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                        val failure = dev.algospider.agent.llm.streaming.parseSseFailure(response, t)
-                        val msg = failure.message.orEmpty()
-                        Log.w(TAG, "onFailure(compat=$compatLevel): $msg")
-                        if (
-                            !emittedAnyChunk &&
-                                compatLevel < 2 &&
-                                response?.code in listOf(400, 422) &&
-                                shouldRetryWithCompatStrip(msg)
-                        ) {
-                            runCatching { eventSource.cancel() }
-                            startAttempt(compatLevel + 1)
-                            return
                         }
-                        close(failure)
                     }
-
-                    override fun onClosed(eventSource: EventSource) {
-                        close()
+                    val usage = OpenAiCommon.parseChatCompletionsUsage(root["usage"] as? JsonObject)
+                    if (choiceList.isNotEmpty() || usage != null) {
+                        emitChunk(MessageChunk(id = chunkId, model = model, choices = choiceList, usage = usage))
                     }
                 }
-            activeEventSource = factory.newEventSource(request, listener)
-        }
-
-        startAttempt(0)
-
-        awaitClose { activeEventSource?.cancel() }
+            },
+            shouldRetryHttpFailure = { compatLevel, emittedAnyChunk, statusCode, failure ->
+                !emittedAnyChunk &&
+                    compatLevel < 2 &&
+                    statusCode in listOf(400, 422) &&
+                    shouldRetryWithCompatStrip(failure.message.orEmpty())
+            },
+        )
     }
 
     private fun shouldRetryWithCompatStrip(errorText: String): Boolean {
@@ -279,6 +235,10 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
             low.contains("include_usage") ||
             low.contains("temperature") ||
             low.contains("top_p") ||
+            low.contains("parallel_tool_calls") ||
+            low.contains("tool_choice") ||
+            low.contains("max_tokens") ||
+            low.contains("max_completion_tokens") ||
             low.contains("invalid")
     }
 
@@ -300,6 +260,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
 
         return buildJsonObject {
                 put("model", params.model.modelId)
+                put("stream", stream)
                 put(
                     "messages",
                     buildMessages(
@@ -309,13 +270,15 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                     ),
                 )
 
-                if (compatStripLevel < 2 && isModelAllowTemperature(params.model)) {
+                if (compatStripLevel < 2 && OpenAiCommon.isModelAllowTemperature(params.model)) {
                     if (params.temperature != null) put("temperature", params.temperature)
                     if (params.topP != null) put("top_p", params.topP)
                 }
-                if (params.maxTokens != null) put("max_tokens", params.maxTokens)
+                if (params.maxTokens != null && compatStripLevel < 2) {
+                    val usesMaxCompletion = !OpenAiCommon.isModelAllowTemperature(params.model) || compatStripLevel > 0
+                    put(if (usesMaxCompletion) "max_completion_tokens" else "max_tokens", params.maxTokens)
+                }
 
-                put("stream", stream)
                 if (stream && compatStripLevel == 0 && host != "api.mistral.ai") {
                     put("stream_options", buildJsonObject { put("include_usage", true) })
                 }
@@ -334,7 +297,10 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                     val level = params.reasoningLevel
                     val lowId = params.model.modelId.lowercase()
                     when (host) {
-                        "openrouter.ai" -> {
+                        "openrouter.ai",
+                        "api.kilo.ai",
+                        "ai-gateway.kilo.ai",
+                        "opencode.ai" -> {
                             put(
                                 "reasoning",
                                 buildJsonObject {
@@ -416,6 +382,10 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                 }
 
                 if (params.tools.isNotEmpty()) {
+                    if (compatStripLevel == 0) {
+                        put("tool_choice", "auto")
+                        put("parallel_tool_calls", true)
+                    }
                     putJsonArray("tools") {
                         params.tools.forEach { tool ->
                             add(
@@ -436,10 +406,6 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                 }
             }
             .mergeCustomBody(params.customBody)
-    }
-
-    private fun isModelAllowTemperature(model: Model): Boolean {
-        return !ModelRegistry.OPENAI_O_MODELS.match(model.modelId) && !ModelRegistry.GPT_5.match(model.modelId)
     }
 
     private fun buildMessages(
@@ -504,10 +470,10 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                                 put("role", "tool")
                                 put("name", tool.toolName)
                                 put("tool_call_id", tool.toolCallId)
-                                put(
-                                    "content",
-                                    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text },
-                                )
+                                when (val toolContent = OpenAiCommon.buildChatToolOutputContent(tool.output)) {
+                                    is String -> put("content", toolContent)
+                                    is JsonArray -> put("content", toolContent)
+                                }
                             }
                         )
                     }
@@ -554,8 +520,10 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                 put("reasoning_content", reasoningPart.reasoning)
             }
 
-            // content
-            if (contentParts.isEmpty()) {
+            // Omit empty content string when emitting tool_calls so OpenAI/compatible gateways stay strict.
+            if (contentParts.isEmpty() && tools.isNotEmpty()) {
+                // omitted
+            } else if (contentParts.isEmpty()) {
                 put("content", "")
             } else if (contentParts.size == 1 && contentParts[0] is UIMessagePart.Text) {
                 put("content", (contentParts[0] as UIMessagePart.Text).text)
@@ -638,7 +606,7 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
             buildJsonObject {
                 put("role", JsonPrimitive(message.role.name.lowercase()))
 
-                if (message.parts.isOnlyTextPart()) {
+                if (OpenAiCommon.isOnlyTextPart(message.parts)) {
                     put("content", message.parts.filterIsInstance<UIMessagePart.Text>().first().text)
                 } else {
                     putJsonArray("content") {
@@ -799,24 +767,6 @@ class ChatCompletionsAPI(private val client: OkHttpClient, private val keyRoulet
                 else -> error("unknown annotation type: $type")
             }
         }
-    }
-
-    private fun parseTokenUsage(jsonObject: JsonObject?): TokenUsage? {
-        if (jsonObject == null) return null
-        return TokenUsage(
-            promptTokens = jsonObject["prompt_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            completionTokens = jsonObject["completion_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            totalTokens = jsonObject["total_tokens"]?.jsonPrimitive?.intOrNull ?: 0,
-            cachedTokens =
-                jsonObject["prompt_tokens_details"]?.jsonObjectOrNull?.get("cached_tokens")?.jsonPrimitive?.intOrNull
-                    ?: 0,
-        )
-    }
-
-    private fun List<UIMessagePart>.isOnlyTextPart(): Boolean {
-        val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
-        val texts = filter { it is UIMessagePart.Text }.size
-        return gonnaSend == texts && texts == 1
     }
 
     companion object {

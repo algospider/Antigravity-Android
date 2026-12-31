@@ -430,17 +430,25 @@ class SaveMemoryTool : DeclarativeTool {
     override val displayName = "Save Memory"
     override val kind = ToolKind.EDIT
     override val description =
-        "Persists a durable user preference (`global`), repo convention (`project`), or local note (`private`)."
+        "Persists a durable user preference (`global`), repo convention (`project`), local note (`private`), or structured REM verified experience card (`problem` + `root_cause` + `verified_solution`)."
 
     override fun schema(): InputSchema =
         schemaObj(required = listOf("fact")) {
-            strProp("fact", "Clear, durable fact or preference to save.")
-            strProp("scope", "Tier: 'global', 'project', or 'private' (default 'global').")
+            strProp("fact", "Clear, durable fact, preference, or short problem summary to save.")
+            strProp("scope", "Tier: 'global', 'project', 'private', or 'experience' (default 'global').")
+            strProp("title", "Optional short title for an experience card.")
+            strProp("root_cause", "Optional verified root cause (for REM experience card).")
+            strProp("verified_solution", "Optional verified fix recipe (for REM experience card).")
+            strProp("tags", "Optional comma-separated keywords/tags.")
         }
 
     override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
         val fact = args.str("fact").orEmpty()
         val scope = args.str("scope") ?: "global"
+        val title = args.str("title").orEmpty()
+        val rootCause = args.str("root_cause").orEmpty()
+        val solution = args.str("verified_solution").orEmpty()
+        val tags = args.str("tags")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
         return object : ToolInvocation {
             override val toolName = name
             override val displayName = this@SaveMemoryTool.displayName
@@ -449,7 +457,9 @@ class SaveMemoryTool : DeclarativeTool {
             override val isParallelizable = false
             override val waitForPrevious = false
 
-            override fun getDisplayTitle() = "Save $scope memory"
+            override fun getDisplayTitle() =
+                if (scope.equals("experience", true) || solution.isNotBlank()) "Save experience card"
+                else "Save $scope memory"
 
             override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
 
@@ -458,6 +468,22 @@ class SaveMemoryTool : DeclarativeTool {
                 targetApprovalMode: ApprovalMode?,
                 onLiveOutput: suspend (String) -> Unit,
             ): ToolExecutionResult {
+                if (scope.equals("experience", true) || solution.isNotBlank() || rootCause.isNotBlank()) {
+                    val card =
+                        context.memoryManager.saveExperienceCard(
+                            dev.algospider.agent.kernel.context.ExperienceCard(
+                                title = title.ifBlank { fact.take(64) },
+                                problem = fact,
+                                rootCause = rootCause.ifBlank { "Captured from verified mission execution." },
+                                verifiedSolution = solution.ifBlank { fact },
+                                tags = tags,
+                                verified = true,
+                            )
+                        )
+                    return ToolExecutionResult(
+                        "Saved verified experience card `#${card.id}` (**${card.title}**) to experience store."
+                    )
+                }
                 val file = context.memoryManager.saveMemoryFact(fact, scope)
                 return ToolExecutionResult("Saved memory to `${file.absolutePath}`.")
             }

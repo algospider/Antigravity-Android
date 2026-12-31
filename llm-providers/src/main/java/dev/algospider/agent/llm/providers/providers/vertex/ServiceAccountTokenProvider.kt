@@ -1,5 +1,6 @@
 package dev.algospider.agent.llm.providers.providers.vertex
 
+import dev.algospider.agent.llm.streaming.await
 import java.security.KeyFactory
 import java.security.PrivateKey
 import java.security.Signature
@@ -96,7 +97,7 @@ class ServiceAccountTokenProvider(private val http: OkHttpClient) {
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .build()
 
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).await().use { resp ->
                 if (!resp.isSuccessful) {
                     val body = resp.body.string()
                     throw IllegalStateException("Token endpoint ${resp.code}: $body")

@@ -13,6 +13,7 @@ import dev.algospider.agent.llm.providers.EmbeddingGenerationParams
 import dev.algospider.agent.llm.providers.EmbeddingGenerationResult
 import dev.algospider.agent.llm.providers.ImageEditParams
 import dev.algospider.agent.llm.providers.ImageGenerationParams
+import dev.algospider.agent.llm.providers.Modality
 import dev.algospider.agent.llm.providers.Model
 import dev.algospider.agent.llm.providers.ModelAbility
 import dev.algospider.agent.llm.providers.Provider
@@ -21,6 +22,7 @@ import dev.algospider.agent.llm.providers.TextGenerationParams
 import dev.algospider.agent.llm.providers.mergeCustomBody
 import dev.algospider.agent.llm.providers.providers.openai.ChatCompletionsAPI
 import dev.algospider.agent.llm.providers.providers.openai.ResponseAPI
+import dev.algospider.agent.llm.providers.providers.shared.ModelDiscoveryClient
 import dev.algospider.agent.llm.providers.registry.ModelRegistry
 import dev.algospider.agent.llm.providers.toHeaders
 import dev.algospider.agent.llm.streaming.KeyRoulette
@@ -62,58 +64,68 @@ class OpenAIProvider(private val client: OkHttpClient, context: Context? = null)
             val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()).trim()
             val normalizedBaseUrl = ProviderUrlNormalizer.normalizeOpenAiBaseUrl(providerSetting.baseUrl)
             val candidates = ProviderUrlNormalizer.buildOpenAiModelListCandidateUrls(providerSetting.baseUrl)
-            if (candidates.isEmpty()) error("Base URL is empty")
 
-            var firstError: String? = null
-            var hadSuccessfulResponse = false
-
-            for (candidateUrl in candidates) {
-                val reqBuilder = Request.Builder().url(candidateUrl).get().configureReferHeaders(normalizedBaseUrl)
-                if (key.isNotBlank()) {
-                    reqBuilder.addHeader("Authorization", "Bearer $key")
-                }
-
-                val response =
-                    runCatching { client.newCall(reqBuilder.build()).await() }
-                        .getOrElse { err ->
-                            if (firstError == null) {
-                                firstError = err.message ?: err.javaClass.simpleName
-                            }
-                            continue
-                        }
-
-                val bodyStr = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    if (firstError == null) {
-                        firstError = "HTTP ${response.code} ${bodyStr.take(240)}".trim()
+            ModelDiscoveryClient.fetchFirstNonEmpty(
+                client = client,
+                candidates = candidates,
+                buildRequest = { candidateUrl ->
+                    val reqBuilder = Request.Builder().url(candidateUrl).get().configureReferHeaders(normalizedBaseUrl)
+                    if (key.isNotBlank()) {
+                        reqBuilder.addHeader("Authorization", "Bearer $key")
                     }
-                    continue
-                }
-
-                hadSuccessfulResponse = true
-                val parsed =
-                    runCatching {
-                            val root = json.parseToJsonElement(bodyStr)
-                            ProviderUrlNormalizer.parseOpenAiOrOllamaModels(root)
+                    reqBuilder.build()
+                },
+                parseBody = { bodyStr ->
+                    val root = json.parseToJsonElement(bodyStr)
+                    val parsed = ProviderUrlNormalizer.parseOpenAiOrOllamaModelDetails(root)
+                    val ordered =
+                        if (
+                            ProviderUrlNormalizer.isKiloEndpoint(normalizedBaseUrl) ||
+                                (key.isBlank() && ProviderUrlNormalizer.isKeylessEndpoint(normalizedBaseUrl))
+                        ) {
+                            parsed.sortedWith(
+                                compareByDescending<dev.algospider.agent.llm.core.ParsedProviderModel> {
+                                        it.id.equals("kilo-auto/free", ignoreCase = true)
+                                    }
+                                    .thenByDescending {
+                                        it.supportsTextOutput && !ProviderUrlNormalizer.isNonChatModelId(it.id)
+                                    }
+                                    .thenByDescending { it.isFree }
+                            )
+                        } else {
+                            parsed
                         }
-                        .getOrDefault(emptyList())
-
-                if (parsed.isNotEmpty()) {
-                    return@withContext parsed.map { (id, displayName) ->
+                    ordered.map { detail ->
+                        val resolvedBase = ModelRegistry.resolveAbilitiesOrNull(detail.id)
+                        val resolvedAbilities = buildList {
+                            if (resolvedBase != null) {
+                                addAll(resolvedBase)
+                            } else if (detail.supportsTools == null) {
+                                add(ModelAbility.TOOL)
+                            }
+                            if (detail.supportsTools == true && ModelAbility.TOOL !in this) {
+                                add(ModelAbility.TOOL)
+                            }
+                            if (detail.supportsReasoning == true && ModelAbility.REASONING !in this) {
+                                add(ModelAbility.REASONING)
+                            }
+                        }
+                        val inputMods =
+                            if (detail.supportsVision == true) {
+                                listOf(Modality.TEXT, Modality.IMAGE)
+                            } else {
+                                listOf(Modality.TEXT)
+                            }
                         Model(
-                            modelId = id,
-                            displayName = displayName,
-                            abilities = ModelRegistry.MODEL_ABILITIES.getData(id).ifEmpty { listOf(ModelAbility.TOOL) },
+                            modelId = detail.id,
+                            displayName = detail.displayName,
+                            inputModalities = inputMods,
+                            abilities = resolvedAbilities,
+                            isFree = detail.isFree,
                         )
                     }
-                }
-            }
-
-            if (hadSuccessfulResponse && firstError == null) {
-                emptyList()
-            } else {
-                error("Failed to get models: ${firstError ?: "no model entries returned"}")
-            }
+                },
+            )
         }
 
     override suspend fun getBalance(providerSetting: ProviderSetting.OpenAI): String =

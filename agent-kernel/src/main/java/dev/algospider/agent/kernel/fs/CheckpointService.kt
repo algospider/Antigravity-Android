@@ -1,10 +1,12 @@
 package dev.algospider.agent.kernel.fs
 
+import dev.algospider.agent.workspace.GitSnapshotStore
 import dev.algospider.agent.workspace.PathSafety
 import dev.algospider.agent.workspace.WorkspaceDiscovery
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlinx.serialization.Serializable
@@ -12,14 +14,15 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Cline-inspired workspace checkpoint and deterministic rollback manager stored inside `kernel-state/checkpoints/`.
- * Automatically snapshots targeted files before approved mutating edits (`captureAutoBeforeEdit`) and supports manual
- * snapshots and exact byte-level restores (`restoreCheckpoint`), even when the workspace is not a Git repository.
+ * Workspace checkpoint and deterministic rollback manager stored inside `kernel-state/checkpoints/`. Automatically
+ * snapshots targeted files before approved mutating edits (`captureAutoBeforeEdit`) and supports manual snapshots and
+ * exact byte-level restores (`restoreCheckpoint`), even when the workspace is not a Git repository.
  */
 class CheckpointService(
     private val workspaceRootProvider: () -> File,
     private val checkpointsRoot: File,
     private val fileObservationTracker: FileObservationTracker = FileObservationTracker(),
+    private val snapshotStore: GitSnapshotStore? = null,
 ) {
     @Serializable
     data class CheckpointFileState(
@@ -60,6 +63,34 @@ class CheckpointService(
                 createCheckpoint(label = "Pre-$toolName: ${summary.take(48)}", paths = paths, isAuto = true)
             }
             .getOrNull()
+    }
+
+    /**
+     * Captures a workspace snapshot immediately before a prompt turn starts so Rewind/Fork can roll back atomically.
+     */
+    @Synchronized
+    fun createTurnSnapshot(turnIndex: Int, promptPreview: String): CheckpointEntry? =
+        runCatching {
+                createCheckpoint(
+                    label = "Turn #${turnIndex + 1}: ${promptPreview.take(44)}",
+                    paths = emptyList(),
+                    isAuto = true,
+                )
+            }
+            .getOrNull()
+
+    /** Copies checkpoint manifest & blobs to a forked mission's checkpoint directory. */
+    @Synchronized
+    fun cloneTo(targetCheckpointsRoot: File, upToTimestampMs: Long = Long.MAX_VALUE) {
+        val entries = loadManifest().entries.filter { it.timestampMs <= upToTimestampMs }
+        targetCheckpointsRoot.mkdirs()
+        for (cp in entries) {
+            val srcBlobs = File(checkpointsRoot, "blobs/${cp.id}")
+            if (srcBlobs.isDirectory) {
+                srcBlobs.copyRecursively(File(targetCheckpointsRoot, "blobs/${cp.id}"), overwrite = true)
+            }
+        }
+        File(targetCheckpointsRoot, "manifest.json").writeText(json.encodeToString(Manifest(entries)))
     }
 
     @Synchronized
@@ -115,17 +146,17 @@ class CheckpointService(
     fun formatCheckpointList(): String {
         val entries = listCheckpoints()
         if (entries.isEmpty()) return "No checkpoints recorded yet for this mission."
-        val df = SimpleDateFormat("HH:mm:ss", Locale.US)
         return buildString {
                 append("Checkpoints (").append(entries.size).append("):\n")
                 entries.forEach { cp ->
                     val tag = if (cp.isAuto) "auto" else "manual"
+                    val ts = TIME_FMT.format(Instant.ofEpochMilli(cp.timestampMs).atZone(ZoneId.systemDefault()))
                     append("- ")
                         .append(cp.id)
                         .append(" [")
                         .append(tag)
                         .append(" ")
-                        .append(df.format(Date(cp.timestampMs)))
+                        .append(ts)
                         .append("] ")
                         .append(cp.label)
                         .append(" (")
@@ -189,5 +220,12 @@ class CheckpointService(
     private fun saveManifest(manifest: Manifest) {
         checkpointsRoot.mkdirs()
         manifestFile.writeText(json.encodeToString(manifest))
+    }
+
+    suspend fun captureGitSnapshotIfSupported(scopeKey: String = "mission") =
+        snapshotStore?.capture(workspaceRootProvider(), scopeKey)
+
+    companion object {
+        private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
     }
 }

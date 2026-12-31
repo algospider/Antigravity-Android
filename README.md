@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="./docs/assets/hero-banner.svg" width="100%" alt="Antigravity Studio for Android" />
+  <img src="./docs/assets/hero-banner.svg" width="100%" alt="Botix Studio for Android" />
   <br /><br />
   <p>
     <strong>Package:</strong> <code>dev.algospider.agent</code> &nbsp;·&nbsp;
-    <a href="https://github.com/algospider/Antigravity-Android/releases">Releases</a> &nbsp;·&nbsp;
+    <a href="https://github.com/algospider/Botix-Studio/releases">Releases</a> &nbsp;·&nbsp;
     <a href="./LICENSE">Apache-2.0 License</a> &nbsp;·&nbsp;
     <a href="./THIRD_PARTY_NOTICES.md">Third-Party Notices</a>
   </p>
@@ -60,8 +60,9 @@
 | `:agent-kernel` | Autonomous turn loop, parallel scheduler, policy gates, 6 subagents & verification gate |
 | `:llm-providers` | SSE/REST clients, URL normalizer, live model fetcher, error classifier & key rotation |
 | `:terminal-engine` | `antigravity-pty-rs` Rust PTY JNI, `proot-rs` launcher, Ubuntu 24.04 + Python 3.12 |
-| `:workspace-git` | Local/SAF storage, workspace discovery, project runner detection & JGit |
-| `:browser-engine` | WebView controller, DOM/JS evaluator, console log capture & NanoHTTPD server |
+| `:workspace-git` | Local/SAF storage, workspace discovery, Rust patch/search/AST engine & JGit |
+| `:browser-engine` | WebView controller, multi-engine RRF web research, Reader Mode & NanoHTTPD preview |
+| `:syntax-engine` | Monarch & Oniguruma multi-language tokenizer (80+ languages & custom grammars) |
 | `:mcp-client` | Model Context Protocol client (`Streamable HTTP` & `SSE`) |
 
 <br />

@@ -7,6 +7,8 @@ import dev.algospider.agent.kernel.BrowserBridge
 import dev.algospider.agent.kernel.McpBridge
 import dev.algospider.agent.kernel.ShellBridge
 import dev.algospider.agent.kernel.TaskItem
+import dev.algospider.agent.kernel.agents.BackgroundSubagentService
+import dev.algospider.agent.kernel.bus.AgentEventBus
 import dev.algospider.agent.kernel.confirmation.ConfirmationUiDetails
 import dev.algospider.agent.kernel.confirmation.MessageBus
 import dev.algospider.agent.kernel.context.ContextArchive
@@ -16,10 +18,12 @@ import dev.algospider.agent.kernel.context.RepoMapService
 import dev.algospider.agent.kernel.context.ToolOutputSpillService
 import dev.algospider.agent.kernel.fs.CheckpointService
 import dev.algospider.agent.kernel.fs.FileObservationTracker
+import dev.algospider.agent.kernel.fs.TurnDiffTracker
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEngine
 import dev.algospider.agent.kernel.policy.PolicyEvaluationRequest
 import dev.algospider.agent.kernel.policy.ToolKind
+import dev.algospider.agent.kernel.services.HookSystem
 import dev.algospider.agent.kernel.services.InjectionService
 import dev.algospider.agent.kernel.services.TopicState
 import dev.algospider.agent.kernel.services.TopicTransition
@@ -67,11 +71,15 @@ data class ToolExecutionContext(
     val policyEngine: PolicyEngine,
     val messageBus: MessageBus,
     val injectionService: InjectionService,
+    val hookSystem: HookSystem = HookSystem(),
+    val eventBus: AgentEventBus? = null,
     val fileObservationTracker: FileObservationTracker = FileObservationTracker(),
     val spillService: ToolOutputSpillService? = null,
     val repoMapService: RepoMapService? = null,
     val checkpointService: CheckpointService? = null,
     val isSubagent: Boolean = false,
+    val worktreesDirProvider: () -> File = { File(plansDir.parentFile, "worktrees/$missionId") },
+    val onWorktreeCreated: (dev.algospider.agent.kernel.MissionWorktreeRecord) -> Unit = {},
     val untrustedContextTainted: Boolean = false,
     val onToolOutputChunk: suspend (String) -> Unit = {},
     val onFocusChanged: (String) -> Unit = {},
@@ -80,6 +88,8 @@ data class ToolExecutionContext(
     val onArtifactPublished: (ArtifactRecord) -> Unit = {},
     val onPlanApproved: (String, ApprovalMode) -> Unit = { _, _ -> },
     val onSubagentEvent: suspend (SubagentLiveEvent) -> Unit = {},
+    val backgroundSubagentService: BackgroundSubagentService? = null,
+    val turnDiffTracker: TurnDiffTracker? = null,
 ) {
     val modifiedBuildFiles: MutableSet<String> = CopyOnWriteArraySet()
     val untrustedFlags: MutableSet<String> = CopyOnWriteArraySet()
@@ -128,9 +138,8 @@ interface DeclarativeTool {
 }
 
 /**
- * Port of gemini-cli `ToolRegistry`: maintains registered tools (built-in, dynamic MCP, skill/agent tools), resolves
- * schemas with optional `wait_for_previous` ordering parameter, and prevents subagents from spawning nested subagents
- * cleanly.
+ * Maintains registered tools (built-in, dynamic MCP, skill/agent tools), resolves schemas with optional
+ * `wait_for_previous` ordering parameter, and prevents subagents from spawning nested subagents cleanly.
  */
 class ToolRegistry {
     private val tools = CopyOnWriteArrayList<DeclarativeTool>()
@@ -177,14 +186,13 @@ class ToolRegistry {
     ): List<Tool> {
         return getToolsForModel(approvalMode, includeSubagentTool, excludedTools).map { decl ->
             val baseSchema = decl.schema()
-            val augmentedSchema = if (!decl.isParallelizable) augmentWithWaitForPrevious(baseSchema) else baseSchema
             Tool(
                 name = decl.name,
                 description = decl.description,
-                parameters = { augmentedSchema },
+                parameters = { baseSchema },
                 needsApproval = false,
                 execute = { _: com.google.gson.JsonElement ->
-                    listOf(UIMessagePart.Text("Managed by Antigravity Scheduler"))
+                    listOf(UIMessagePart.Text("Managed by Botix Scheduler"))
                 },
             )
         }
@@ -285,7 +293,21 @@ class ToolRegistry {
                 }
             }
             if (missing.isEmpty()) return null
-            return "Missing required parameter(s) [${missing.joinToString(", ")}] for '${tool.name}'. Received: ${args.toString().take(240)}"
+            val expectedSummary =
+                objSchema.properties.entries.take(8).joinToString(", ") { (k, el) ->
+                    val t = (el as? JsonObject)?.get("type")?.let { (it as? JsonPrimitive)?.content } ?: "any"
+                    val mark = if (k in required) "*" else ""
+                    "$k$mark:$t"
+                }
+            return buildString {
+                append("Invalid arguments for tool '${tool.name}':\n")
+                missing.forEach { field -> append("- ").append(field).append(": required and missing\n") }
+                if (expectedSummary.isNotBlank()) {
+                    append("\nExpected parameters: ").append(expectedSummary).append('\n')
+                }
+                append("\nArguments provided:\n").append(args.toString().take(300))
+                append("\n\nUpdate the arguments and call the tool again.")
+            }
         }
 
         fun JsonObject.str(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Antigravity Terminal Setup - Modern Android Compatible
+# Botix Terminal Setup - Modern Android Compatible
 # Runs once on first terminal launch to extract and configure official Ubuntu Base container
 
 set -e
@@ -171,8 +171,10 @@ for system_mnt in /apex /odm /product /system /system_ext /vendor \
 done
 unset system_mnt
 
-ARGS="$ARGS -b /sdcard"
-ARGS="$ARGS -b /storage"
+if [ "${HAS_STORAGE_ACCESS:-false}" = "true" ]; then
+  [ -e /sdcard ] && ARGS="$ARGS -b $(realpath /sdcard 2>/dev/null || printf '%s' /sdcard):/sdcard"
+  [ -d /storage ] && [ -r /storage ] && ARGS="$ARGS -b /storage"
+fi
 ARGS="$ARGS -b /dev"
 ARGS="$ARGS -b /data"
 ARGS="$ARGS -b /dev/urandom:/dev/random"
@@ -270,11 +272,12 @@ ff02::3     ip6-allhosts"
 mkdir -p "$SANDBOX_DIR/etc"
 
 # write hostname
-printf '%s\n' "Antigravity" > "$SANDBOX_DIR/etc/hostname"
+printf '%s\n' "Botix" > "$SANDBOX_DIR/etc/hostname"
 
-# write resolv.conf (create file if not exists, then overwrite)
-: > "$SANDBOX_DIR/etc/resolv.conf"
-printf '%s\n' "$nameserver" > "$SANDBOX_DIR/etc/resolv.conf"
+# write resolv.conf only if missing/empty so Android NetworkCallback DNS sync isn't overwritten
+if [ ! -s "$SANDBOX_DIR/etc/resolv.conf" ]; then
+    printf '%s\n' "$nameserver" > "$SANDBOX_DIR/etc/resolv.conf"
+fi
 
 # write hosts
 printf '%s\n' "$hosts" > "$SANDBOX_DIR/etc/hosts"

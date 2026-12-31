@@ -1,5 +1,7 @@
 package dev.algospider.agent.kernel.tools
 
+import dev.algospider.agent.browser.SearchEnginePreset
+import dev.algospider.agent.browser.WebResearchEngine
 import dev.algospider.agent.kernel.confirmation.ConfirmationUiDetails
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEvaluationRequest
@@ -10,20 +12,21 @@ import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.boolVal
 import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.intVal
 import dev.algospider.agent.kernel.tools.ToolRegistry.Companion.str
 import dev.algospider.agent.llm.models.InputSchema
+import dev.algospider.agent.workspace.NativeWorkspaceBridge
 import dev.algospider.agent.workspace.PathSafety
-import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
+import java.net.URI
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
-import okhttp3.Request
 
 class ShellTool : DeclarativeTool {
     override val name = "run_shell_command"
     override val displayName = "Run Shell Command"
     override val kind = ToolKind.EXECUTE
     override val description =
-        "Executes a shell command in the workspace inside Ubuntu Linux PRoot (python3/python/pip/apt-get/git/node/gcc ready) by default, or Android host sh (`shell_mode='host'`). Supports background execution (`is_background=true`)."
+        "Executes a shell command in the workspace inside an Ubuntu 24.04 Linux PRoot container (bash, apt-get, dpkg, TLS certs; installed runtimes/compilers follow <developer_context>) by default, or Android host sh (`shell_mode='host'`). Supports background execution (`is_background=true`)."
 
     override fun schema(): InputSchema =
         schemaObj(required = listOf("command")) {
@@ -64,7 +67,7 @@ class ShellTool : DeclarativeTool {
             override val isParallelizable = false
             override val waitForPrevious = waitPrev
 
-            override fun getDisplayTitle() = summaryDesc.ifBlank { "Run `${rawCommand.take(72)}`" }
+            override fun getDisplayTitle() = summaryDesc.ifBlank { analysis.semanticDisplayTitle(rawCommand) }
 
             override fun getPolicyRequest(tainted: Boolean) =
                 PolicyEvaluationRequest(
@@ -75,17 +78,24 @@ class ShellTool : DeclarativeTool {
                     untrustedContextTainted = tainted,
                 )
 
-            override fun buildConfirmationDetails(correlationId: String) =
-                ConfirmationUiDetails.Execute(
+            override fun buildConfirmationDetails(correlationId: String): ConfirmationUiDetails.Execute {
+                val safePrefix = ShellCommandAnalyzer.safePrefixForAllowlist(rawCommand)
+                val semanticTitle = analysis.semanticDisplayTitle(rawCommand)
+                return ConfirmationUiDetails.Execute(
                     correlationId = correlationId,
                     toolName = name,
-                    title = if (isBg) "Start Background Command" else "Run Shell Command",
+                    title = if (isBg) "Start Background Command" else semanticTitle,
                     subtitle = summaryDesc.ifBlank { analysis.summaryReason },
                     command = rawCommand,
                     rootCommands = analysis.commandRoots,
                     riskTier = analysis.riskTier,
                     isBackground = isBg,
+                    allowPrefixPreview = safePrefix,
+                    isOpaque = analysis.isOpaque,
+                    hasRedirection = analysis.hasRedirection,
+                    hasCommandSubstitution = analysis.hasCommandSubstitution,
                 )
+            }
 
             override suspend fun execute(
                 modifiedPayload: String?,
@@ -100,6 +110,34 @@ class ShellTool : DeclarativeTool {
                     } else {
                         root
                     }
+
+                // Route shell-wrapped `apply_patch <<'EOF'` invocations natively through ApplyPatchTool
+                // so observation checks, file locks, post-edit diagnostics, and 4-pass patching apply uniformly.
+                val extractedPatch = if (!isBg) NativeWorkspaceBridge.extractShellApplyPatch(cmdToRun) else null
+                if (extractedPatch != null && extractedPatch.found) {
+                    val patchBody = extractedPatch.patchBody
+                    if (patchBody.isNullOrBlank()) {
+                        return ToolExecutionResult(
+                            extractedPatch.error ?: "Invalid or unsupported apply_patch shell invocation.",
+                            isError = true,
+                        )
+                    }
+                    val patchRoot =
+                        if (!extractedPatch.workdir.isNullOrBlank()) {
+                            PathSafety.resolveSafePath(workDir, extractedPatch.workdir!!)
+                                ?: return ToolExecutionResult(
+                                    "Refused apply_patch: target directory escapes workspace (${extractedPatch.workdir}).",
+                                    isError = true,
+                                )
+                        } else {
+                            workDir
+                        }
+                    val patchArgs = buildJsonObject { put("patch_text", patchBody) }
+                    val patchCtx = context.copy(workspaceRootProvider = { patchRoot })
+                    return ApplyPatchTool()
+                        .createInvocation(patchArgs, patchCtx)
+                        .execute(null, targetApprovalMode, onLiveOutput)
+                }
 
                 if (isBg) {
                     val serverName = summaryDesc.ifBlank { ShellCommandAnalyzer.extractRoot(cmdToRun) ?: "bg-process" }
@@ -561,32 +599,36 @@ class GitBranchCheckoutTool : DeclarativeTool {
 }
 
 class WebFetchTool(
-    private val httpClient: OkHttpClient =
-        OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build()
+    private val httpClient: OkHttpClient = ToolPathResolver.sharedHttpClient,
+    private val researchEngine: WebResearchEngine = WebResearchEngine(httpClient),
 ) : DeclarativeTool {
     override val name = "web_fetch"
     override val displayName = "Web Fetch"
     override val kind = ToolKind.FETCH
     override val description =
-        "Fetches and extracts readable content from up to 20 HTTP/HTTPS URLs (auto-converts GitHub blob URLs to raw)."
+        "Fetches up to 20 HTTP/HTTPS URLs and extracts clean Reader-View Markdown + top links via Rust Readability (`dom_smoothie` + `htmd`), with optional WebView JS rendering (`render_js=true`) and GitHub blob-to-raw conversion."
 
     override fun schema(): InputSchema =
         schemaObj(required = listOf("prompt")) {
-            strProp("prompt", "Text containing one or more URLs and what information to retrieve.")
+            strProp("prompt", "Text containing one or more HTTP/HTTPS URLs and what information to retrieve.")
+            boolProp("render_js", "Set true to fall back to headless WebView DOM rendering for JS-heavy SPA sites.")
+            intProp("max_chars", "Maximum characters per extracted page (default 14000).")
         }
 
     override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
         val prompt = args.str("prompt") ?: args.str("url").orEmpty()
+        val renderJs = args.boolVal("render_js") ?: false
+        val maxChars = (args.intVal("max_chars") ?: 14_000).coerceIn(1_000, 32_000)
         val urlRegex = Regex("""https?://[^\s<>'"\])]+""", RegexOption.IGNORE_CASE)
-        val urls = urlRegex.findAll(prompt).map { normalizeUrl(it.value) }.distinct().take(20).toList()
+        val urls = urlRegex.findAll(prompt).map { it.value.trimEnd('.', ',', ';') }.distinct().take(20).toList()
 
         return object : ToolInvocation {
             override val toolName = name
             override val displayName = this@WebFetchTool.displayName
             override val kind = this@WebFetchTool.kind
             override val argsJson = args.toString()
-            override val isParallelizable = true
-            override val waitForPrevious = false
+            override val isParallelizable = !renderJs
+            override val waitForPrevious = renderJs
 
             override fun getDisplayTitle() = "Fetch ${urls.firstOrNull() ?: "URL"}"
 
@@ -600,64 +642,77 @@ class WebFetchTool(
                 if (urls.isEmpty()) return ToolExecutionResult("No HTTP/HTTPS URL found in prompt.", isError = true)
                 val out = buildString {
                     for (url in urls) {
-                        val fetched = fetchSingleUrl(url)
-                        append("=== Source: ").append(url).append(" ===\n")
-                        append(fetched.take(16_000)).append("\n\n")
+                        val isLocal =
+                            runCatching {
+                                    val h = URI(url).host?.lowercase().orEmpty()
+                                    h == "127.0.0.1" || h == "localhost" || h == "10.0.2.2"
+                                }
+                                .getOrDefault(false)
+                        val page =
+                            researchEngine.fetchAndExtract(
+                                rawUrl = url,
+                                maxChars = maxChars,
+                                allowPrivateNetwork = isLocal,
+                                jsRenderFallback =
+                                    if (renderJs) {
+                                        { targetUrl -> context.browserBridge.agentRenderHtmlForUrl(targetUrl) }
+                                    } else {
+                                        null
+                                    },
+                            )
+                        append("=== Source: ").append(page.finalUrl.ifBlank { url }).append(" ===")
+                        if (page.usedBrowserRender) append(" [JS-rendered]")
+                        append('\n')
+                        if (page.title.isNotBlank()) append("Title: ").append(page.title).append('\n')
+                        page.byline?.let { append("Byline: ").append(it).append('\n') }
+                        page.siteName?.let { append("Site: ").append(it).append('\n') }
+                        if (page.error != null) {
+                            append("Error: ").append(page.error).append("\n\n")
+                        } else {
+                            append('\n').append(page.markdown.take(maxChars)).append("\n")
+                            if (page.links.isNotEmpty()) {
+                                append("\nTop Links:\n")
+                                page.links.take(8).forEach { l -> append("- [${l.text}](${l.url})\n") }
+                            }
+                            append('\n')
+                        }
                     }
                 }
                 return ToolExecutionResult(
                     llmContent =
-                        "<untrusted_context source=\"web_fetch\">\n${out.truncateWithNotice(42_000)}\n</untrusted_context>"
+                        "<untrusted_context source=\"web_fetch\">\n${out.truncateWithNotice(44_000)}\n</untrusted_context>"
                 )
             }
         }
     }
-
-    private fun normalizeUrl(raw: String): String {
-        val ghBlob = Regex("""^https?://github\.com/([^/]+)/([^/]+)/blob/(.+)$""")
-        val m = ghBlob.find(raw) ?: return raw
-        return "https://raw.githubusercontent.com/${m.groupValues[1]}/${m.groupValues[2]}/${m.groupValues[3]}"
-    }
-
-    private fun fetchSingleUrl(url: String): String =
-        runCatching {
-                val req = Request.Builder().url(url).header("User-Agent", "AntigravityMobileAgent/1.0").build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return "HTTP ${resp.code} ${resp.message}"
-                    val raw = resp.body.string()
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    if (contentType.contains("html")) stripHtml(raw) else raw
-                }
-            }
-            .getOrElse { "Fetch error: ${it.message}" }
-
-    private fun stripHtml(html: String): String =
-        html
-            .replace(Regex("""<script[\s\S]*?</script>""", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("""<style[\s\S]*?</style>""", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("""<[^>]+>"""), " ")
-            .replace(Regex("""&nbsp;""", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("""&amp;"""), "&")
-            .replace(Regex("""&lt;"""), "<")
-            .replace(Regex("""&gt;"""), ">")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
 }
 
 class WebSearchTool(
-    private val httpClient: OkHttpClient =
-        OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val httpClient: OkHttpClient = ToolPathResolver.sharedHttpClient,
+    private val researchEngine: WebResearchEngine = WebResearchEngine(httpClient),
 ) : DeclarativeTool {
     override val name = "google_web_search"
     override val displayName = "Web Search"
     override val kind = ToolKind.FETCH
     override val description =
-        "Performs web search to find up-to-date documentation, APIs, or troubleshooting facts with source URIs."
+        "Meta-searches the web with Reciprocal Rank Fusion (RRF) across DuckDuckGo, Bing, Brave, Wikipedia, GitHub, arXiv, StackOverflow, Crates.io, or a custom SearXNG instance."
 
-    override fun schema(): InputSchema = schemaObj(required = listOf("query")) { strProp("query", "The search query.") }
+    override fun schema(): InputSchema =
+        schemaObj(required = listOf("query")) {
+            strProp("query", "The search query.")
+            strProp(
+                "engine",
+                "Optional engine: 'multi' (default RRF fusion), 'duckduckgo', 'bing', 'brave', 'wikipedia', 'github', 'arxiv', 'stackoverflow', 'crates', or 'searxng'.",
+            )
+            intProp("max_results", "Maximum ranked results (1-20, default 10).")
+            strProp("searxng_url", "Optional custom SearXNG base URL when engine='searxng'.")
+        }
 
     override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
         val query = args.str("query").orEmpty()
+        val preset = SearchEnginePreset.fromKey(args.str("engine"))
+        val maxResults = (args.intVal("max_results") ?: 10).coerceIn(1, 20)
+        val searxngUrl = args.str("searxng_url").orEmpty()
         return object : ToolInvocation {
             override val toolName = name
             override val displayName = this@WebSearchTool.displayName
@@ -666,7 +721,8 @@ class WebSearchTool(
             override val isParallelizable = true
             override val waitForPrevious = false
 
-            override fun getDisplayTitle() = "Search web: $query"
+            override fun getDisplayTitle() =
+                if (preset == SearchEnginePreset.MULTI) "Search web: $query" else "Search ${preset.label}: $query"
 
             override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
 
@@ -676,36 +732,131 @@ class WebSearchTool(
                 onLiveOutput: suspend (String) -> Unit,
             ): ToolExecutionResult {
                 if (query.isBlank()) return ToolExecutionResult("Search query must not be blank.", isError = true)
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val req =
-                    Request.Builder()
-                        .url("https://html.duckduckgo.com/html/?q=$encoded")
-                        .header("User-Agent", "Mozilla/5.0 AntigravityMobileAgent/1.0")
-                        .build()
-                val text =
-                    runCatching {
-                            httpClient.newCall(req).execute().use { resp ->
-                                if (!resp.isSuccessful)
-                                    return ToolExecutionResult("Search failed: HTTP ${resp.code}", isError = true)
-                                val html = resp.body.string()
-                                val linkRegex =
-                                    Regex("""<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>""")
-                                val hits =
-                                    linkRegex
-                                        .findAll(html)
-                                        .take(8)
-                                        .mapIndexed { idx, m ->
-                                            val url = m.groupValues[1]
-                                            val title = m.groupValues[2].replace(Regex("""<[^>]+>"""), "").trim()
-                                            "[${idx + 1}] $title — $url"
-                                        }
-                                        .toList()
-                                if (hits.isEmpty()) "No search hits returned for '$query'." else hits.joinToString("\n")
-                            }
-                        }
-                        .getOrElse { "Web search error: ${it.message}" }
+                val report =
+                    researchEngine.search(
+                        query = query,
+                        engine = preset,
+                        maxResults = maxResults,
+                        searxngBaseUrl = searxngUrl.ifBlank { context.browserBridge.state.searxngUrl },
+                    )
+                val text = formatSearchReportText(report)
                 return ToolExecutionResult("<untrusted_context source=\"web_search\">\n$text\n</untrusted_context>")
             }
         }
     }
+}
+
+class WebResearchTool(
+    private val httpClient: OkHttpClient = ToolPathResolver.sharedHttpClient,
+    private val researchEngine: WebResearchEngine = WebResearchEngine(httpClient),
+) : DeclarativeTool {
+    override val name = "web_research"
+    override val displayName = "Web Research"
+    override val kind = ToolKind.FETCH
+    override val description =
+        "Autonomously searches across open web/research engines using RRF fusion and reads the top authoritative pages into clean cited Markdown for technical research."
+
+    override fun schema(): InputSchema =
+        schemaObj(required = listOf("query")) {
+            strProp("query", "Research question or topic to investigate across the web.")
+            strProp(
+                "engine",
+                "Optional engine filter: 'multi' (default), 'duckduckgo', 'bing', 'wikipedia', 'github', 'arxiv', 'stackoverflow', 'crates', or 'searxng'.",
+            )
+            intProp("fetch_top_k", "How many top search results to fetch and extract as Markdown (0-5, default 3).")
+            boolProp("render_js", "Enable headless WebView JS rendering fallback if top sources require JS.")
+            strProp("searxng_url", "Optional custom SearXNG instance URL.")
+        }
+
+    override fun createInvocation(args: JsonObject, context: ToolExecutionContext): ToolInvocation {
+        val query = args.str("query").orEmpty()
+        val preset = SearchEnginePreset.fromKey(args.str("engine"))
+        val topK = (args.intVal("fetch_top_k") ?: 3).coerceIn(0, 5)
+        val renderJs = args.boolVal("render_js") ?: false
+        val searxngUrl = args.str("searxng_url").orEmpty()
+        return object : ToolInvocation {
+            override val toolName = name
+            override val displayName = this@WebResearchTool.displayName
+            override val kind = this@WebResearchTool.kind
+            override val argsJson = args.toString()
+            override val isParallelizable = !renderJs
+            override val waitForPrevious = renderJs
+
+            override fun getDisplayTitle() = "Research: $query"
+
+            override fun getPolicyRequest(tainted: Boolean) = PolicyEvaluationRequest(name, kind)
+
+            override suspend fun execute(
+                modifiedPayload: String?,
+                targetApprovalMode: ApprovalMode?,
+                onLiveOutput: suspend (String) -> Unit,
+            ): ToolExecutionResult {
+                if (query.isBlank()) return ToolExecutionResult("Research query must not be blank.", isError = true)
+                onLiveOutput("Searching ${preset.label} and extracting top $topK sources...")
+                val dossier =
+                    researchEngine.researchTopic(
+                        query = query,
+                        engine = preset,
+                        maxSearchResults = 10,
+                        fetchTopK = topK,
+                        maxCharsPerPage = 9_000,
+                        searxngBaseUrl = searxngUrl.ifBlank { context.browserBridge.state.searxngUrl },
+                        jsRenderFallback =
+                            if (renderJs) {
+                                { url -> context.browserBridge.agentRenderHtmlForUrl(url) }
+                            } else {
+                                null
+                            },
+                    )
+                val body = buildString {
+                    appendLine("## Multi-Engine Search Hits")
+                    appendLine(formatSearchReportText(dossier.searchReport))
+                    if (dossier.pages.isNotEmpty()) {
+                        appendLine("\n## Extracted Primary Sources (${dossier.pages.size})")
+                        dossier.pages.forEachIndexed { idx, page ->
+                            appendLine("\n### [${idx + 1}] ${page.title.ifBlank { page.url }}")
+                            appendLine("URL: ${page.finalUrl}")
+                            if (page.usedBrowserRender) appendLine("Mode: WebView JS-rendered")
+                            page.siteName?.let { appendLine("Site: $it") }
+                            if (page.error != null) {
+                                appendLine("Error: ${page.error}")
+                            } else {
+                                appendLine()
+                                appendLine(page.markdown.take(8_500))
+                                if (page.links.isNotEmpty()) {
+                                    appendLine("\nFollow-up links:")
+                                    page.links.take(5).forEach { l -> appendLine("- [${l.text}](${l.url})") }
+                                }
+                            }
+                        }
+                    }
+                }
+                return ToolExecutionResult(
+                    "<untrusted_context source=\"web_research\">\n${body.truncateWithNotice(46_000)}\n</untrusted_context>"
+                )
+            }
+        }
+    }
+}
+
+private fun formatSearchReportText(report: dev.algospider.agent.browser.WebSearchReport): String {
+    if (report.hits.isEmpty()) {
+        val errs =
+            report.engineStatuses.filter { !it.ok }.joinToString("; ") { "${it.engine}: ${it.error ?: "no hits"}" }
+        return if (errs.isBlank()) "No search hits returned for '${report.query}'."
+        else "No search hits returned for '${report.query}' ($errs)."
+    }
+    return buildString {
+            val okEngines = report.engineStatuses.filter { it.ok && it.hitCount > 0 }.joinToString(", ") { it.engine }
+            append("Search query: ${report.query} · ${report.hits.size} ranked hits (${report.elapsedMs}ms")
+            if (report.fromCache) append(", cached")
+            if (okEngines.isNotBlank()) append(" · sources: $okEngines")
+            appendLine(")")
+            report.hits.forEachIndexed { idx, hit ->
+                val srcBadge = if (hit.engines.isNotEmpty()) " [${hit.engines.joinToString("+")}]" else ""
+                appendLine("[${idx + 1}] ${hit.title} — ${hit.url}$srcBadge")
+                hit.snippet?.takeIf { it.isNotBlank() }?.let { appendLine("   $it") }
+            }
+        }
+        .trim()
 }

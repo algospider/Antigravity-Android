@@ -6,8 +6,7 @@ import dev.algospider.agent.llm.providers.registry.ModelsDevCatalog
 import kotlin.math.ceil
 
 /**
- * Context and output token limits ported from gemini-cli `tokenLimits.ts` and extended for all supported OpenAI,
- * Claude, DeepSeek, Qwen, and Gemma families in Antigravity Mobile.
+ * Context and output token limits for all supported OpenAI, Claude, DeepSeek, Qwen, and Gemma model families in Botix.
  */
 object TokenLimits {
     const val DEFAULT_TOKEN_LIMIT = 1_048_576
@@ -30,12 +29,13 @@ object TokenLimits {
             m.contains("gemini") -> DEFAULT_TOKEN_LIMIT
             m.contains("claude") -> if (m.contains("1m")) 1_000_000 else CLAUDE_DEFAULT_TOKEN_LIMIT
             m.contains("deepseek") -> DEEPSEEK_DEFAULT_TOKEN_LIMIT
-            m.contains("gpt-5") || m.contains("o3") || m.contains("o4") -> GPT5_TOKEN_LIMIT
+            m.contains("gpt-5") || m.contains("gpt-6") || m.contains("o3") || m.contains("o4") -> GPT5_TOKEN_LIMIT
             m.contains("gpt-4.1") -> 1_047_576
             m.contains("gpt-4") || m.contains("o1") -> OPENAI_DEFAULT_TOKEN_LIMIT
             m.contains("nemotron-3") || m.contains("kimi-k2") -> 256_000
+            m.contains("kilo-auto") || m.contains("kilo/") -> 200_000
             m.contains("nemotron") || m.contains("llama-3") || m.contains("llama-4") || m.contains("grok") -> 128_000
-            m.contains("qwen3") || m.contains("qwen-plus") || m.contains("qwen-max") -> 128_000
+            m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen-plus") || m.contains("qwen-max") -> 128_000
             else -> DEFAULT_TOKEN_LIMIT
         }
     }
@@ -51,19 +51,21 @@ object TokenLimits {
             m.contains("claude-3-7") ||
                 m.contains("claude-sonnet-4") ||
                 m.contains("claude-opus-4") ||
-                m.contains("claude-haiku-4") -> 64_000
+                m.contains("claude-haiku-4") ||
+                m.contains("claude-4") -> 64_000
             m.contains("claude") -> 8_192
-            m.contains("deepseek-reasoner") || m.contains("deepseek-r1") -> 32_768
-            m.contains("deepseek") -> 8_192
-            m.contains("gpt-5") || m.contains("o3") || m.contains("o4") -> 100_000
+            m.contains("deepseek-reasoner") || m.contains("deepseek-r1") || m.contains("deepseek-v4") -> 32_768
+            m.contains("deepseek") -> 16_384
+            m.contains("gpt-5") || m.contains("gpt-6") || m.contains("o3") || m.contains("o4") -> 100_000
+            m.contains("kimi-k2") || m.contains("glm-5") || m.contains("qwen3") -> 32_768
             else -> 16_384
         }
     }
 }
 
 /**
- * Fast, synchronous token estimator aligned with gemini-cli's `estimateTokenCountSync`: counts ASCII vs CJK/Unicode
- * text weight and estimates fixed budgets for multimodal parts.
+ * Fast, synchronous token estimator: counts ASCII vs CJK/Unicode text weight and estimates fixed budgets for multimodal
+ * parts.
  */
 object TokenEstimator {
     private const val IMAGE_TOKEN_ESTIMATE = 258

@@ -1,5 +1,5 @@
-//! Native Rust PTY & process supervisor for Antigravity Android Terminal,
-//! adapting LocalDesktop's `rustix` PTY lifecycle to the Android TerminalView JNI bridge.
+//! Native Rust PTY & process supervisor for Botix Android Terminal,
+//! adapting `rustix` PTY lifecycle to the Android TerminalView JNI bridge.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};

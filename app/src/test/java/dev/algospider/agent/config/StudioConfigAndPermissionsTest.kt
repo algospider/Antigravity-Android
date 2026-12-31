@@ -156,7 +156,7 @@ class StudioConfigAndPermissionsTest {
         assertThat(DeviceSetupCatalog.providerGuides().size).isAtLeast(6)
         assertThat(DeviceSetupCatalog.workspaceGuides()).hasSize(4)
         assertThat(DeviceSetupCatalog.starterPrompts()).hasSize(3)
-        assertThat(DeviceSetupCatalog.quickTroubleshootingTips()).hasSize(4)
+        assertThat(DeviceSetupCatalog.quickTroubleshootingTips()).hasSize(5)
     }
 
     @Test
@@ -211,5 +211,53 @@ class StudioConfigAndPermissionsTest {
 
         assertThat(initial.presetForProvider(nvidia)).isEqualTo(ProviderPreset.NVIDIA)
         assertThat(initial.presetForProvider(gemini)).isEqualTo(ProviderPreset.GEMINI)
+    }
+
+    @Test
+    fun `kilo keyless activation satisfies credentials without api key and free tier presets are cataloged`() {
+        val base = StudioConfigState()
+        assertThat(base.activeNeedsCredentials()).isTrue()
+
+        val withKilo = base.withKeylessKiloActivated()
+        assertThat(withKilo.activeNeedsCredentials()).isFalse()
+
+        val (activeProv, activeModel) = withKilo.resolveActiveProviderAndModel()!!
+        assertThat(activeProv.name).isEqualTo("Kilo Gateway")
+        assertThat((activeProv as ProviderSetting.OpenAI).apiKey).isEmpty()
+        assertThat(activeProv.baseUrl).isEqualTo("https://api.kilo.ai/api/gateway")
+        assertThat(activeModel.modelId).isEqualTo("kilo-auto/free")
+        assertThat(activeModel.isFree).isTrue()
+        assertThat(withKilo.hasCredentials(activeProv)).isTrue()
+
+        // Blank-key keyed cloud providers still require credentials; keyless local/Kilo do not
+        val blankOpenAi = ProviderSetting.OpenAI(name = "OpenAI", apiKey = "", baseUrl = "https://api.openai.com/v1")
+        val blankOllama =
+            ProviderSetting.OpenAI(name = "Ollama Local", apiKey = "", baseUrl = "http://127.0.0.1:11434/v1")
+        assertThat(withKilo.hasCredentials(blankOpenAi)).isFalse()
+        assertThat(withKilo.hasCredentials(blankOllama)).isTrue()
+
+        // Verify newly added free-tier presets and setup guide prominence
+        val presetNames = ProviderPreset.entries.map { it.name }.toSet()
+        assertThat(presetNames).containsAtLeast("KILO", "SAMBANOVA", "Z_AI", "COHERE", "OPENCODE")
+        assertThat(ProviderPreset.KILO.allowsKeyless).isTrue()
+        assertThat(ProviderPreset.OLLAMA.allowsKeyless).isTrue()
+        assertThat(ProviderPreset.Z_AI.defaultBaseUrl).isEqualTo("https://api.z.ai/api/paas/v4")
+        assertThat(DeviceSetupCatalog.providerGuides().first().preset).isEqualTo(ProviderPreset.KILO)
+    }
+
+    @Test
+    fun `theme palettes cover dark and light contrast tokens cleanly with legacy config fallback`() {
+        val defaults = StudioConfigState()
+        assertThat(defaults.themePalette).isEqualTo(StudioThemePalette.GRAPHITE_IRIS)
+        assertThat(defaults.autoCompressThresholdRatio).isEqualTo(0.82f)
+
+        StudioThemePalette.entries.forEach { palette ->
+            val dark = dev.algospider.agent.ui.theme.darkTokensFor(palette)
+            val light = dev.algospider.agent.ui.theme.lightTokensFor(palette)
+            assertThat(dark.isDark).isTrue()
+            assertThat(light.isDark).isFalse()
+            assertThat(dark.accent).isNotEqualTo(dark.card)
+            assertThat(light.accent).isNotEqualTo(light.card)
+        }
     }
 }

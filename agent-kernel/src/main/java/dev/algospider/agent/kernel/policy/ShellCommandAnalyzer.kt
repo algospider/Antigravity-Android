@@ -1,9 +1,10 @@
 package dev.algospider.agent.kernel.policy
 
+import dev.algospider.agent.workspace.NativeWorkspaceBridge
+
 /**
- * Port of gemini-cli `shell-utils.ts` + Andee `RiskClassifier.kt` / `ShellPolicy.kt`: tokenizes chained shell commands,
- * unwraps wrappers (`bash -c`, `sudo`, `env`, etc.), detects command substitutions and output redirections, and
- * classifies operational risk.
+ * Tokenizes chained shell commands, unwraps wrappers (`bash -c`, `sudo`, `env`, etc.), detects command substitutions
+ * and output redirections, and classifies operational risk.
  */
 object ShellCommandAnalyzer {
     enum class RiskTier {
@@ -26,6 +27,9 @@ object ShellCommandAnalyzer {
         val isInteractiveGemini: Boolean,
         val riskTier: RiskTier,
         val summaryReason: String,
+        val isOpaque: Boolean = false,
+        val parsedActions: List<NativeWorkspaceBridge.ParsedShellActionDto> = emptyList(),
+        val canonicalApprovalKey: String = rawCommand.trim(),
     ) {
         val isPureReadOnly: Boolean
             get() =
@@ -34,6 +38,28 @@ object ShellCommandAnalyzer {
                     !hasCommandSubstitution &&
                     !hasDangerousFlags &&
                     !isRemoteOperation
+
+        /** Human-readable intent summary derived from AST semantic parsing (`Read`, `Search`, `List`, or command). */
+        fun semanticDisplayTitle(fallback: String = rawCommand.trim()): String {
+            val first = parsedActions.firstOrNull()
+            return when (first) {
+                is NativeWorkspaceBridge.ParsedShellActionDto.Read ->
+                    if (parsedActions.size == 1) "Read ${first.name}" else "Read ${parsedActions.size} files"
+                is NativeWorkspaceBridge.ParsedShellActionDto.Search ->
+                    when {
+                        !first.query.isNullOrBlank() && !first.path.isNullOrBlank() ->
+                            "Search '${first.query}' in ${first.path}"
+                        !first.query.isNullOrBlank() -> "Search '${first.query}'"
+                        else -> "Search files"
+                    }
+                is NativeWorkspaceBridge.ParsedShellActionDto.ListFiles ->
+                    if (!first.path.isNullOrBlank()) "List ${first.path}" else "List workspace files"
+                else -> "Run `${fallback.take(72)}`"
+            }
+        }
+
+        fun primaryReadPathOrNull(): String? =
+            (parsedActions.firstOrNull() as? NativeWorkspaceBridge.ParsedShellActionDto.Read)?.path
     }
 
     private val READ_ONLY_ROOTS =
@@ -199,19 +225,37 @@ object ShellCommandAnalyzer {
     private val DANGEROUS_FLAGS = Regex("""(^|\s)(--force|-f|--hard|-rf|-fr|--no-verify|--delete|-D)(\s|$)""")
 
     fun analyze(command: String): CommandAnalysis {
+        val native = NativeWorkspaceBridge.analyzeShell(command)
         val strippedHeredoc = stripHeredocBodies(command)
-        val hasSubst = detectCommandSubstitution(strippedHeredoc)
-        val hasRedir = detectRedirection(strippedHeredoc)
-        val segments = splitChainedSegments(strippedHeredoc)
-        val roots = segments.mapNotNull { extractRoot(it) }
-        val hasDanger = DANGEROUS_FLAGS.containsMatchIn(strippedHeredoc)
+        val scan =
+            if (native != null) {
+                ShellAstScanner.ScanOutcome(
+                    segments = native.segments,
+                    hasRedirection = native.hasRedirection,
+                    hasCommandSubstitution = native.hasCommandSubstitution,
+                    hasUnclosedQuote = native.hasUnclosedQuote,
+                    exceedsBudget = command.length > ShellAstScanner.MAX_INPUT_LENGTH,
+                    hasSyntaxError = !native.parsedOk,
+                )
+            } else {
+                ShellAstScanner.scan(strippedHeredoc)
+            }
+        val hasSubst = scan.hasCommandSubstitution
+        val hasRedir = scan.hasRedirection
+        val segments = scan.segments
+        val roots =
+            if (native != null && native.commandRoots.isNotEmpty()) native.commandRoots
+            else segments.mapNotNull { extractRoot(it) }
+        val nativeDanger = native?.dangerousMatch
+        val hasDanger = DANGEROUS_FLAGS.containsMatchIn(strippedHeredoc) || nativeDanger != null
         val isRemote = REMOTE_PATTERNS.any { it.containsMatchIn(strippedHeredoc) }
         val isBuild = roots.any { it.substringAfterLast('/') in BUILD_TEST_ROOTS }
         val isInteractiveGemini =
-            segments.any { seg ->
-                val root = extractRoot(seg)
-                root == "gemini" || root == "antigravity"
-            }
+            roots.any { it == "gemini" || it == "antigravity" || it == "botix" } ||
+                segments.any { seg ->
+                    val root = extractRoot(seg)
+                    root == "gemini" || root == "antigravity" || root == "botix"
+                }
 
         var highestTier = RiskTier.SAFE
         var reason = "read-only command"
@@ -226,11 +270,31 @@ object ShellCommandAnalyzer {
         if (CRITICAL_PATTERNS.any { it.containsMatchIn(strippedHeredoc) }) {
             bump(RiskTier.CRITICAL, "destructive system/git operation")
         }
+        if (nativeDanger == "ForcedRm") {
+            val targetsCriticalPath =
+                native?.literalCommands?.any { cmd ->
+                    cmd.firstOrNull()?.substringAfterLast('/') == "rm" &&
+                        cmd.drop(1).any { arg ->
+                            arg == "/" || arg == "/*" || arg == "~" || arg == "~/*" || arg == "\$HOME"
+                        }
+                } == true
+            if (targetsCriticalPath) {
+                bump(RiskTier.CRITICAL, "forced removal targeting root or home path")
+            } else {
+                bump(RiskTier.HIGH, "forced or nested rm command detected by AST")
+            }
+        } else if (nativeDanger == "Other") {
+            bump(RiskTier.HIGH, "deeply nested or opaque command wrapper")
+        }
         if (HIGH_PATTERNS.any { it.containsMatchIn(strippedHeredoc) }) {
             bump(RiskTier.HIGH, "high-impact or privilege-escalating command")
         }
-        if (hasSubst) {
-            bump(RiskTier.MEDIUM, "contains shell command substitution")
+        if (hasSubst || scan.isOpaque) {
+            bump(
+                RiskTier.MEDIUM,
+                if (scan.hasUnclosedQuote || scan.exceedsBudget || scan.hasSyntaxError) "opaque shell quoting or syntax"
+                else "contains shell command substitution",
+            )
         }
         if (isRemote) {
             bump(RiskTier.MEDIUM, "performs remote network transfer or mutation")
@@ -242,23 +306,26 @@ object ShellCommandAnalyzer {
             bump(RiskTier.MEDIUM, "mutates files, git history, or packages")
         }
 
-        for (seg in segments) {
-            val segRoot = extractRoot(seg)?.substringAfterLast('/').orEmpty()
-            if (segRoot.isEmpty()) continue
-            val isSafeSeg =
-                when {
-                    segRoot == "git" -> {
-                        val tokens = tokenizeWhitespaceRespectingQuotes(seg)
-                        val sub = tokens.drop(1).firstOrNull { !it.startsWith("-") }
-                        sub != null && sub in GIT_READ_SUBCOMMANDS
-                    }
-                    segRoot == "find" -> !Regex("""\s(-delete|-exec|-execdir)\b""").containsMatchIn(seg)
-                    segRoot == "sed" -> !Regex("""\s-i\b""").containsMatchIn(seg)
-                    segRoot in READ_ONLY_ROOTS -> true
-                    else -> false
+        val inspectedWords = native?.literalCommands.orEmpty()
+        if (inspectedWords.isNotEmpty()) {
+            for (tokens in inspectedWords) {
+                val segRoot = tokens.firstOrNull()?.substringAfterLast('/').orEmpty()
+                if (segRoot.isEmpty()) continue
+                val segStr = tokens.joinToString(" ")
+                val isSafeSeg = isSafeReadOnlyTokens(segRoot, tokens, segStr)
+                if (!isSafeSeg && highestTier == RiskTier.SAFE) {
+                    bump(RiskTier.LOW, "executes non-allowlisted command '$segRoot'")
                 }
-            if (!isSafeSeg && highestTier == RiskTier.SAFE) {
-                bump(RiskTier.LOW, "executes non-allowlisted command '$segRoot'")
+            }
+        } else {
+            for (seg in segments) {
+                val segRoot = extractRoot(seg)?.substringAfterLast('/').orEmpty()
+                if (segRoot.isEmpty()) continue
+                val tokens = tokenizeWhitespaceRespectingQuotes(seg)
+                val isSafeSeg = isSafeReadOnlyTokens(segRoot, tokens, seg)
+                if (!isSafeSeg && highestTier == RiskTier.SAFE) {
+                    bump(RiskTier.LOW, "executes non-allowlisted command '$segRoot'")
+                }
             }
         }
 
@@ -274,148 +341,58 @@ object ShellCommandAnalyzer {
             isInteractiveGemini = isInteractiveGemini,
             riskTier = highestTier,
             summaryReason = reason,
+            isOpaque = scan.isOpaque,
+            parsedActions = native?.parsedActions.orEmpty(),
+            canonicalApprovalKey = native?.canonicalApprovalKey?.ifBlank { null } ?: command.trim(),
         )
     }
 
+    /** Normalized shell key (unwraps `/bin/bash -lc "..."`) for consistent allowlist & rule matching. */
+    fun canonicalKey(command: String): String {
+        val native = NativeWorkspaceBridge.analyzeShell(command)
+        return native?.canonicalApprovalKey?.ifBlank { null } ?: command.trim()
+    }
+
+    private fun isSafeReadOnlyTokens(segRoot: String, tokens: List<String>, rawSeg: String): Boolean =
+        when {
+            segRoot == "git" -> {
+                val sub = tokens.drop(1).firstOrNull { !it.startsWith("-") }
+                sub != null && sub in GIT_READ_SUBCOMMANDS
+            }
+            segRoot == "find" -> !Regex("""(?:^|\s)(-delete|-exec|-execdir)(?:\s|$)""").containsMatchIn(rawSeg)
+            segRoot == "sed" -> !Regex("""(?:^|\s)-i(?:\s|$)""").containsMatchIn(rawSeg)
+            segRoot in READ_ONLY_ROOTS -> true
+            else -> false
+        }
+
     /**
-     * Command prefix helper for `ProceedAlwaysAndSave` (`git status`, `npm test`, etc.), returns null if compound or
-     * dangerous.
+     * Command prefix helper for `ProceedAlwaysAndSave` (`git status`, `docker compose up`, etc.), returns null if
+     * compound, unclosed/opaque, contains unquoted expansions, or dangerous.
      */
     fun safePrefixForAllowlist(command: String): String? {
-        val a = analyze(command)
-        if (a.segments.size != 1 || a.hasCommandSubstitution || a.hasRedirection || a.hasDangerousFlags) {
-            return null
+        val native = NativeWorkspaceBridge.analyzeShell(command)
+        if (native != null) {
+            if (
+                !native.isWordOnlySafeSequence ||
+                    native.isOpaque ||
+                    native.hasRedirection ||
+                    native.dangerousMatch != null ||
+                    native.segments.size != 1
+            ) {
+                return null
+            }
         }
-        val tokens = tokenizeWhitespaceRespectingQuotes(a.segments.first())
-        val prog = tokens.firstOrNull()?.substringAfterLast('/')?.trim().orEmpty()
-        if (prog.isEmpty()) return null
-        val sub = tokens.drop(1).firstOrNull { !it.startsWith("-") && !it.contains('/') && !it.contains('.') }
-        return if (sub != null) "$prog $sub" else prog
+        val stripped = stripHeredocBodies(command)
+        val scan = ShellAstScanner.scan(stripped)
+        if (DANGEROUS_FLAGS.containsMatchIn(stripped)) return null
+        return ShellAstScanner.safePrefix(command, scan, ::extractRoot, ::tokenizeWhitespaceRespectingQuotes)
     }
 
-    fun splitChainedSegments(command: String): List<String> {
-        val out = mutableListOf<String>()
-        val sb = StringBuilder()
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-        var i = 0
-        while (i < command.length) {
-            val c = command[i]
-            if (escaped) {
-                sb.append(c)
-                escaped = false
-                i++
-                continue
-            }
-            if (c == '\\' && !inSingle) {
-                sb.append(c)
-                escaped = true
-                i++
-                continue
-            }
-            if (c == '\'' && !inDouble) {
-                inSingle = !inSingle
-                sb.append(c)
-                i++
-                continue
-            }
-            if (c == '"' && !inSingle) {
-                inDouble = !inDouble
-                sb.append(c)
-                i++
-                continue
-            }
-            if (!inSingle && !inDouble) {
-                val two = if (i + 1 < command.length) command.substring(i, i + 2) else ""
-                if (two == "&&" || two == "||") {
-                    val seg = sb.toString().trim()
-                    if (seg.isNotEmpty()) out.add(seg)
-                    sb.clear()
-                    i += 2
-                    continue
-                }
-                if (c == ';' || c == '|' || c == '\n') {
-                    val seg = sb.toString().trim()
-                    if (seg.isNotEmpty()) out.add(seg)
-                    sb.clear()
-                    i++
-                    continue
-                }
-            }
-            sb.append(c)
-            i++
-        }
-        val tail = sb.toString().trim()
-        if (tail.isNotEmpty()) out.add(tail)
-        return out
-    }
+    fun splitChainedSegments(command: String): List<String> = ShellAstScanner.scan(command).segments
 
-    fun detectCommandSubstitution(command: String): Boolean {
-        var inSingle = false
-        var escaped = false
-        var i = 0
-        while (i < command.length) {
-            val c = command[i]
-            if (escaped) {
-                escaped = false
-                i++
-                continue
-            }
-            if (c == '\\' && !inSingle) {
-                escaped = true
-                i++
-                continue
-            }
-            if (c == '\'') {
-                inSingle = !inSingle
-                i++
-                continue
-            }
-            if (!inSingle) {
-                if (c == '`') return true
-                if (c == '$' && i + 1 < command.length && command[i + 1] == '(') return true
-                if ((c == '<' || c == '>') && i + 1 < command.length && command[i + 1] == '(') return true
-            }
-            i++
-        }
-        return false
-    }
+    fun detectCommandSubstitution(command: String): Boolean = ShellAstScanner.scan(command).hasCommandSubstitution
 
-    fun detectRedirection(command: String): Boolean {
-        var inSingle = false
-        var inDouble = false
-        var escaped = false
-        var i = 0
-        while (i < command.length) {
-            val c = command[i]
-            if (escaped) {
-                escaped = false
-                i++
-                continue
-            }
-            if (c == '\\' && !inSingle) {
-                escaped = true
-                i++
-                continue
-            }
-            if (c == '\'' && !inDouble) {
-                inSingle = !inSingle
-                i++
-                continue
-            }
-            if (c == '"' && !inSingle) {
-                inDouble = !inDouble
-                i++
-                continue
-            }
-            if (!inSingle && !inDouble && (c == '>' || c == '<')) {
-                return true
-            }
-            i++
-        }
-        return false
-    }
+    fun detectRedirection(command: String): Boolean = ShellAstScanner.scan(command).hasRedirection
 
     internal fun extractRoot(segment: String): String? {
         val tokens = tokenizeWhitespaceRespectingQuotes(segment)

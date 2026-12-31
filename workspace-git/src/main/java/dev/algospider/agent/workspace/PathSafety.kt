@@ -1,6 +1,7 @@
 package dev.algospider.agent.workspace
 
 import java.io.File
+import java.nio.file.Files
 
 object PathSafety {
 
@@ -21,12 +22,25 @@ object PathSafety {
                 File(canonicalWorkspace, trimmed)
             }
 
-        val canonicalTarget = canonicalOrSelf(candidate)
-        return if (allowedRoots.any { root -> isWithinRoot(canonicalTarget, root) }) {
-            canonicalTarget
-        } else {
-            null
+        val canonicalTarget = canonicalOrResolveThroughParent(candidate)
+        if (!allowedRoots.any { root -> isWithinRoot(canonicalTarget, root) }) {
+            return null
         }
+
+        // Also block symlink hops inside allowedRoots that point outside allowedRoots even when dangling.
+        var cursor: File? = candidate.absoluteFile
+        while (cursor != null) {
+            val path = cursor.toPath()
+            if (Files.isSymbolicLink(path)) {
+                val linkTarget = canonicalOrSelf(cursor)
+                if (!allowedRoots.any { root -> isWithinRoot(linkTarget, root) }) {
+                    return null
+                }
+            }
+            if (allowedRoots.any { root -> canonicalOrSelf(cursor) == root }) break
+            cursor = cursor.parentFile
+        }
+        return canonicalTarget
     }
 
     fun isWithinRoot(target: File, root: File): Boolean {
@@ -45,10 +59,30 @@ object PathSafety {
         return if (targetPath.startsWith(prefix)) targetPath.removePrefix(prefix) else targetPath
     }
 
-    private fun canonicalOrSelf(file: File): File =
-        try {
-            file.canonicalFile
-        } catch (_: Exception) {
-            file.absoluteFile
+    private fun canonicalOrResolveThroughParent(file: File): File {
+        canonicalOrNull(file)?.let { if (file.exists()) return it }
+        // Resolve deepest existing ancestor canonically so relative `..` cannot bypass non-existent intermediate
+        // segments.
+        val segments = ArrayDeque<String>()
+        var current: File? = file.absoluteFile
+        while (current != null && !current.exists()) {
+            segments.addFirst(current.name)
+            current = current.parentFile
         }
+        var resolved = if (current != null) canonicalOrSelf(current) else file.absoluteFile
+        for (seg in segments) {
+            resolved =
+                when (seg) {
+                    "",
+                    "." -> resolved
+                    ".." -> resolved.parentFile ?: resolved
+                    else -> File(resolved, seg)
+                }
+        }
+        return canonicalOrSelf(resolved)
+    }
+
+    private fun canonicalOrNull(file: File): File? = runCatching { file.canonicalFile }.getOrNull()
+
+    private fun canonicalOrSelf(file: File): File = canonicalOrNull(file) ?: file.absoluteFile
 }

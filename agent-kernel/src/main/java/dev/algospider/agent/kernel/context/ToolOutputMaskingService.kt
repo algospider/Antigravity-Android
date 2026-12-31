@@ -5,9 +5,9 @@ import dev.algospider.agent.llm.core.TokenLimits
 import java.io.File
 
 /**
- * Port of gemini-cli `ToolOutputMaskingService`: protects recent turns verbatim, skips retrieval tools (`read_file`,
- * `glob`, `grep_search`, `list_directory`, `read_many_files`, `read_earlier`), and offloads oversized older tool
- * outputs to disk with a head+tail preview & exact file path so context stays lean without loss.
+ * Protects recent turns verbatim, skips retrieval tools (`read_file`, `glob`, `grep_search`, `list_directory`,
+ * `read_many_files`, `read_earlier`), and offloads oversized older tool outputs to disk with a head+tail preview &
+ * exact file path so context stays lean without loss.
  */
 class ToolOutputMaskingService(
     private val maskOutputDir: File,
@@ -45,28 +45,32 @@ class ToolOutputMaskingService(
             }
         val modelLimit = TokenLimits.tokenLimit(modelId)
         val softBudget = (modelLimit * 0.45).toInt()
+        val largeArgTools = setOf("write_file", "write_to_file", "replace", "edit_file", "apply_patch")
         if (
             totalEstimatedTokens < softBudget &&
                 turns.none { t ->
                     t.parts.any {
-                        it is HistoryPart.FunctionResponse &&
+                        (it is HistoryPart.FunctionResponse &&
                             it.maskedOutputPath == null &&
-                            it.responseText.length > minCharThresholdToMask * 2
+                            it.responseText.length > minCharThresholdToMask * 2) ||
+                            (it is HistoryPart.FunctionCall &&
+                                it.name in largeArgTools &&
+                                it.argsJson.length > minCharThresholdToMask)
                     }
                 }
         ) {
             return MaskResult(turns, 0, 0L)
         }
 
-        // Find index protecting the last N user turns (or all turns if fewer exist).
+        // Find index protecting the last N user turns (capped at 8 turns in single-turn autonomous loops).
         val boundaryIndices = turns.indices.filter { turns[it].role == TurnRole.USER && turns[it].isUserTurnBoundary }
-        val protectFromIndex =
+        val boundaryProtectedIndex =
             if (boundaryIndices.size > protectRecentUserTurns) {
                 boundaryIndices[boundaryIndices.size - protectRecentUserTurns]
             } else {
-                // Keep the very latest turn pair untouched even in one-turn long agent runs.
                 (turns.size - 4).coerceAtLeast(0)
             }
+        val protectFromIndex = maxOf(boundaryProtectedIndex, (turns.size - 8).coerceAtLeast(0))
 
         var maskedCount = 0
         var bytesSaved = 0L
@@ -76,21 +80,35 @@ class ToolOutputMaskingService(
                 var turnChanged = false
                 val newParts =
                     turn.parts.map { part ->
-                        if (
+                        when {
                             part is HistoryPart.FunctionResponse &&
                                 part.maskedOutputPath == null &&
                                 !part.collapsedNotice &&
                                 part.name !in exemptTools &&
-                                part.responseText.length >= minCharThresholdToMask
-                        ) {
-                            val savedFile = persistToolOutput(part.id, part.name, part.responseText)
-                            val preview = buildPreview(part.responseText, savedFile)
-                            maskedCount++
-                            bytesSaved += (part.responseText.length - preview.length).coerceAtLeast(0)
-                            turnChanged = true
-                            part.copy(responseText = preview, maskedOutputPath = savedFile.absolutePath)
-                        } else {
-                            part
+                                part.responseText.length >= minCharThresholdToMask -> {
+                                val savedFile = persistToolOutput(part.id, part.name, part.responseText)
+                                val preview = buildPreview(part.responseText, savedFile)
+                                maskedCount++
+                                bytesSaved += (part.responseText.length - preview.length).coerceAtLeast(0)
+                                turnChanged = true
+                                part.copy(responseText = preview, maskedOutputPath = savedFile.absolutePath)
+                            }
+                            part is HistoryPart.FunctionCall &&
+                                part.name in largeArgTools &&
+                                part.argsJson.length >= minCharThresholdToMask -> {
+                                val savedFile = persistToolOutput(part.id, "${part.name}_args", part.argsJson)
+                                val pathMatch =
+                                    Regex(""""(?:file_path|path|filePath|target_file)"\s*:\s*"([^"]{1,300})"""")
+                                        .find(part.argsJson)
+                                val fp = (pathMatch?.groupValues?.getOrNull(1) ?: "unknown").replace("\"", "\\\"")
+                                val stub =
+                                    """{"file_path":"$fp","offloaded_args_path":"${savedFile.absolutePath.replace("\"", "\\\"")}","omitted_chars":${part.argsJson.length}}"""
+                                maskedCount++
+                                bytesSaved += (part.argsJson.length - stub.length).coerceAtLeast(0)
+                                turnChanged = true
+                                part.copy(argsJson = stub)
+                            }
+                            else -> part
                         }
                     }
                 if (turnChanged) turn.copy(parts = newParts) else turn

@@ -15,8 +15,8 @@ data class PendingInjection(
 )
 
 /**
- * Port of gemini-cli `InjectionService`: allows live user steering mid-run and background shell/subagent completion
- * notifications without cancelling or corrupting the active session.
+ * Allows live user steering mid-run and background shell/subagent completion notifications without cancelling or
+ * corrupting the active session.
  */
 class InjectionService {
     private val queue = ConcurrentLinkedQueue<PendingInjection>()

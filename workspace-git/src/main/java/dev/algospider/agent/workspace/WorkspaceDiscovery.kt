@@ -2,7 +2,7 @@ package dev.algospider.agent.workspace
 
 import java.io.File
 import java.nio.file.FileSystems
-import java.nio.file.Path
+import java.nio.file.Paths
 
 /**
  * Discovers project memory files, JIT subdirectory instructions, agent skills, custom markdown subagents, glob matches
@@ -10,7 +10,13 @@ import java.nio.file.Path
  * home directories.
  */
 object WorkspaceDiscovery {
-    val CONTEXT_FILE_NAMES = listOf("GEMINI.md", "AGENTS.md", "CLAUDE.md")
+    /** Priority order within a directory: AGENTS.override.md > AGENTS.md > GEMINI.md > CLAUDE.md. */
+    val CONTEXT_FILE_NAMES = listOf("AGENTS.override.md", "AGENTS.md", "GEMINI.md", "CLAUDE.md")
+
+    /**
+     * Guidance larger than this is not instruction material and is skipped.
+     */
+    const val MAX_INSTRUCTION_BYTES = 512 * 1024
     val DEFAULT_EXCLUDED_DIRS =
         setOf(
             ".git",
@@ -47,7 +53,30 @@ object WorkspaceDiscovery {
         val maxTurns: Int? = null,
         val maxTimeMinutes: Int? = null,
         val location: String,
+        val isolation: String? = null,
     )
+
+    data class DiscoveredWorkflowCommand(
+        val command: String,
+        val title: String,
+        val description: String,
+        val promptTemplate: String,
+        val sourcePath: String,
+        val sourceKind: String,
+    )
+
+    data class DiscoveredHookEntry(
+        val event: String,
+        val matcher: String = "*",
+        val type: String = "command",
+        val command: String = "",
+        val pattern: String = "",
+        val timeoutMs: Long = 15_000L,
+        val description: String = "",
+        val sourcePath: String = "",
+    )
+
+    data class DiscoveredRuleEntry(val name: String, val path: String, val content: String)
 
     data class MemoryFileEntry(val filePath: String, val content: String, val scope: MemoryScope)
 
@@ -61,9 +90,14 @@ object WorkspaceDiscovery {
 
     data class FileStamp(val size: Long, val modifiedMs: Long)
 
-    data class WorkspaceChange(val relativePath: String, val size: Long, val created: Boolean)
+    data class WorkspaceChange(
+        val relativePath: String,
+        val size: Long,
+        val created: Boolean,
+        val deleted: Boolean = false,
+    )
 
-    /** Glob search sorted newest-modified first, matching gemini-cli's `glob` tool semantics. */
+    /** Glob search sorted newest-modified first, backed natively by Rust parallel walk when available. */
     fun globFiles(
         rootDir: File,
         pattern: String,
@@ -73,26 +107,135 @@ object WorkspaceDiscovery {
     ): List<File> {
         if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
         val normalizedPattern = pattern.trim().removePrefix("./")
-        val ignoreMatchers =
-            if (respectIgnoreFiles) {
-                loadIgnoreMatchers(rootDir)
-            } else {
-                emptyList()
-            }
+        val native =
+            NativeWorkspaceBridge.globFiles(
+                rootPath = rootDir.absolutePath,
+                pattern = normalizedPattern,
+                caseSensitive = caseSensitive,
+                respectIgnore = respectIgnoreFiles,
+                maxResults = maxResults,
+            )
+        if (native != null && native.ok) {
+            return native.paths.map(::File)
+        }
+
+        val ignoreMatcher = if (respectIgnoreFiles) GitIgnoreMatcher.forRoot(rootDir) else null
         val pathMatcher = buildGlobMatcher(normalizedPattern, caseSensitive)
 
         val matches = mutableListOf<File>()
-        walkFiltered(rootDir, rootDir, ignoreMatchers, respectIgnoreFiles) { file ->
-            if (!file.isFile) return@walkFiltered
+        GitIgnoreMatcher.walkFilteredSafe(rootDir, ignoreMatcher, respectIgnoreFiles) { file ->
+            if (!file.isFile) return@walkFilteredSafe
             val rel = file.relativeTo(rootDir).invariantSeparatorsPath
-            if (pathMatcher.matches(Path.of(rel))) {
+            if (pathMatcher.matches(Paths.get(rel))) {
                 matches.add(file)
             }
         }
         return matches.sortedByDescending { it.lastModified() }.take(maxResults)
     }
 
-    /** Discovers root/ancestor and top-level memory files (GEMINI.md, AGENTS.md, CLAUDE.md) for a workspace. */
+    /**
+     * Fuzzy-ranks workspace files using the native `ignore` + `nucleo` matcher when loaded, falling back to substring
+     * search on unconfigured host JVMs.
+     */
+    fun fuzzySearchFiles(
+        rootDir: File,
+        query: String,
+        respectIgnoreFiles: Boolean = true,
+        maxResults: Int = 40,
+    ): List<File> {
+        if (!rootDir.exists() || !rootDir.isDirectory || maxResults <= 0) return emptyList()
+        val native =
+            NativeWorkspaceBridge.fuzzySearchFiles(
+                rootPath = rootDir.absolutePath,
+                query = query,
+                respectIgnore = respectIgnoreFiles,
+                maxResults = maxResults,
+            )
+        if (native != null && native.ok) {
+            return native.matches.mapNotNull { hit -> PathSafety.resolveSafePath(rootDir, hit.relativePath) }
+        }
+        return WorkspaceFiles.findFiles(rootDir, query, limit = maxResults)
+    }
+
+    /** Discovers Starlark `.rules` execution policy files from global and workspace `.agent/rules` directories. */
+    fun discoverExecutionPolicyRuleFiles(
+        workspaceRoot: File,
+        globalConfigDir: File? = null,
+    ): List<NativeWorkspaceBridge.StarlarkRuleFileInput> {
+        val out = mutableListOf<NativeWorkspaceBridge.StarlarkRuleFileInput>()
+        val seen = HashSet<String>()
+        val candidateDirs = buildList {
+            if (globalConfigDir != null) add(File(globalConfigDir, "rules"))
+            add(File(workspaceRoot, ".agent/rules"))
+        }
+        for (dir in candidateDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            dir.listFiles()
+                ?.filter { it.isFile && it.extension.equals("rules", ignoreCase = true) && it.length() in 1..262_144 }
+                ?.sortedBy { it.name }
+                ?.forEach { file ->
+                    val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                    if (seen.add(canonical)) {
+                        val content = runCatching { file.readText() }.getOrNull()
+                        if (!content.isNullOrBlank()) {
+                            out.add(NativeWorkspaceBridge.StarlarkRuleFileInput(canonical, content))
+                        }
+                    }
+                }
+        }
+        return out
+    }
+
+    private fun readInstructionFile(file: File): String? {
+        if (!file.exists() || !file.isFile) return null
+        if (file.length() <= 0L || file.length() > MAX_INSTRUCTION_BYTES) return null
+        val raw = runCatching { file.readText() }.getOrNull() ?: return null
+        if (raw.isBlank() || raw.toByteArray().size > MAX_INSTRUCTION_BYTES) return null
+        return raw
+    }
+
+    /** Picks the highest-priority instruction file present in [dir] (AGENTS.md > GEMINI.md > CLAUDE.md). */
+    private fun firstInstructionInDir(dir: File): File? =
+        CONTEXT_FILE_NAMES.asSequence()
+            .map { File(dir, it) }
+            .firstOrNull { it.isFile && it.length() in 1..MAX_INSTRUCTION_BYTES }
+
+    /** Nearest ancestor containing `.git`, falling back to [start]. */
+    private fun findProjectRoot(start: File): File {
+        val canonicalStart = runCatching { start.canonicalFile }.getOrDefault(start.absoluteFile)
+        var cursor: File? = canonicalStart
+        var depth = 0
+        while (cursor != null && depth < 10) {
+            if (File(cursor, ".git").exists()) return cursor
+            val parent = cursor.parentFile
+            if (parent == null || parent == cursor) break
+            cursor = parent
+            depth++
+        }
+        return canonicalStart
+    }
+
+    /** Walks from [start] up to [stop] inclusively, nearest directory first. */
+    private fun ancestorsNearestFirst(start: File, stop: File): List<File> {
+        val startCanonical = runCatching { start.canonicalFile }.getOrDefault(start.absoluteFile)
+        val stopCanonical = runCatching { stop.canonicalFile }.getOrDefault(stop.absoluteFile)
+        val dirs = mutableListOf<File>()
+        var cursor: File? = startCanonical
+        while (cursor != null) {
+            dirs.add(cursor)
+            if (cursor == stopCanonical) break
+            val parent = cursor.parentFile ?: break
+            if (parent == cursor) break
+            cursor = parent
+        }
+        return dirs
+    }
+
+    /**
+     * Discovers global and project instruction files (AGENTS.md, GEMINI.md, CLAUDE.md) for a workspace: selects the
+     * highest-priority instruction file per directory, walking from the workspace up to the git project root,
+     * nearest-to-farthest, with a 512 KiB size cap.
+     */
     fun discoverProjectMemory(
         workspaceRoot: File,
         globalConfigDir: File? = null,
@@ -105,20 +248,29 @@ object WorkspaceDiscovery {
             if (!file.exists() || !file.isFile) return
             val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
             if (!seenCanonical.add(canonical)) return
-            val raw = runCatching { file.readText() }.getOrNull() ?: return
-            if (raw.isBlank()) return
+            val raw = readInstructionFile(file) ?: return
             val resolved = resolveMarkdownImports(raw, file.parentFile ?: workspaceRoot, mutableSetOf(canonical))
             result.add(MemoryFileEntry(canonical, resolved, scope))
         }
 
         if (globalConfigDir != null) {
-            CONTEXT_FILE_NAMES.forEach { name -> addFile(File(globalConfigDir, name), MemoryScope.GLOBAL) }
+            firstInstructionInDir(globalConfigDir)?.let { addFile(it, MemoryScope.GLOBAL) }
+            addRuleDirectory(File(globalConfigDir, "rules"), MemoryScope.GLOBAL, ::addFile)
         }
 
         if (workspaceRoot.exists() && workspaceRoot.isDirectory) {
-            CONTEXT_FILE_NAMES.forEach { name ->
-                addFile(File(workspaceRoot, name), MemoryScope.PROJECT)
-                addFile(File(workspaceRoot, ".gemini/$name"), MemoryScope.PROJECT)
+            val rootCanonical = runCatching { workspaceRoot.canonicalFile }.getOrDefault(workspaceRoot.absoluteFile)
+            val projectRoot = findProjectRoot(workspaceRoot)
+            for (dir in ancestorsNearestFirst(workspaceRoot, projectRoot)) {
+                firstInstructionInDir(dir)?.let { addFile(it, MemoryScope.PROJECT) }
+                if (dir == rootCanonical) {
+                    CONTEXT_FILE_NAMES.forEach { name ->
+                        addFile(File(workspaceRoot, ".gemini/$name"), MemoryScope.PROJECT)
+                    }
+                }
+            }
+            listOf(".agent/rules", ".clinerules", ".cline/rules", ".claude/rules").forEach { dirRel ->
+                addRuleDirectory(File(workspaceRoot, dirRel), MemoryScope.PROJECT, ::addFile)
             }
         }
 
@@ -127,6 +279,14 @@ object WorkspaceDiscovery {
         }
 
         return result
+    }
+
+    private fun addRuleDirectory(dir: File, scope: MemoryScope, addFile: (File, MemoryScope) -> Unit) {
+        if (!dir.exists() || !dir.isDirectory) return
+        dir.listFiles()
+            ?.filter { it.isFile && (it.extension.equals("md", true) || it.extension.equals("txt", true)) }
+            ?.sortedBy { it.name }
+            ?.forEach { file -> addFile(file, scope) }
     }
 
     /** Discovers JIT subdirectory instruction files from the workspace root down to [accessedPath]. */
@@ -154,19 +314,12 @@ object WorkspaceDiscovery {
 
         val discovered = mutableListOf<MemoryFileEntry>()
         for (dir in dirs) {
-            for (name in CONTEXT_FILE_NAMES) {
-                val candidate = File(dir, name)
-                if (candidate.exists() && candidate.isFile) {
-                    val canonical = runCatching { candidate.canonicalPath }.getOrDefault(candidate.absolutePath)
-                    if (alreadyLoadedPaths.add(canonical)) {
-                        val content = runCatching { candidate.readText() }.getOrNull()
-                        if (!content.isNullOrBlank()) {
-                            val expanded = resolveMarkdownImports(content, dir, mutableSetOf(canonical))
-                            discovered.add(MemoryFileEntry(canonical, expanded, MemoryScope.JIT_SUBDIRECTORY))
-                        }
-                    }
-                }
-            }
+            val candidate = firstInstructionInDir(dir) ?: continue
+            val canonical = runCatching { candidate.canonicalPath }.getOrDefault(candidate.absolutePath)
+            if (!alreadyLoadedPaths.add(canonical)) continue
+            val content = readInstructionFile(candidate) ?: continue
+            val expanded = resolveMarkdownImports(content, dir, mutableSetOf(canonical))
+            discovered.add(MemoryFileEntry(canonical, expanded, MemoryScope.JIT_SUBDIRECTORY))
         }
         return discovered
     }
@@ -253,10 +406,191 @@ object WorkspaceDiscovery {
             maxTurns = fm["max_turns"]?.trim()?.toIntOrNull(),
             maxTimeMinutes = fm["max_time_minutes"]?.trim()?.toIntOrNull(),
             location = file.absolutePath,
+            isolation = fm["isolation"]?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
-    /** Bounded ASCII directory tree matching gemini-cli `getFolderStructure`. */
+    /**
+     * Discovers user & workspace slash workflows/commands across `.agent/workflows/`, `.clinerules/workflows/`,
+     * `.claude/commands/`, and `.gemini/commands/**/*.toml` (`/` + namespace:name).
+     */
+    fun discoverCustomCommands(workspaceRoot: File, globalConfigDir: File? = null): List<DiscoveredWorkflowCommand> {
+        val byCmd = LinkedHashMap<String, DiscoveredWorkflowCommand>()
+
+        fun scanMarkdownDir(dir: File, kind: String) {
+            if (!dir.exists() || !dir.isDirectory) return
+            dir.walkTopDown()
+                .maxDepth(4)
+                .filter { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                .sortedBy { it.path }
+                .forEach { file ->
+                    val rel = file.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".md").removeSuffix(".MD")
+                    val cmdName = "/" + rel.replace('/', ':').lowercase().replace(Regex("[^a-z0-9_:-]+"), "-")
+                    val raw = runCatching { file.readText() }.getOrNull()?.trim().orEmpty()
+                    if (raw.isEmpty()) return@forEach
+                    val fmMatch = FRONTMATTER_REGEX.find(raw)
+                    val fm = fmMatch?.let { parseFrontmatterMap(it.groupValues[1]) }.orEmpty()
+                    val body = fmMatch?.groupValues?.getOrNull(2)?.trim().takeIf { !it.isNullOrEmpty() } ?: raw
+                    val title =
+                        fm["title"]?.takeIf { it.isNotBlank() }
+                            ?: file.nameWithoutExtension.replace('-', ' ').replace('_', ' ').replaceFirstChar {
+                                it.uppercase()
+                            }
+                    val desc =
+                        fm["description"]?.takeIf { it.isNotBlank() }
+                            ?: body.lines().firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.take(100)
+                            ?: "Custom $kind workflow"
+                    byCmd[cmdName] =
+                        DiscoveredWorkflowCommand(
+                            command = cmdName,
+                            title = title,
+                            description = desc,
+                            promptTemplate = body,
+                            sourcePath = file.absolutePath,
+                            sourceKind = kind,
+                        )
+                }
+        }
+
+        fun scanTomlCommandsDir(dir: File, kind: String) {
+            if (!dir.exists() || !dir.isDirectory) return
+            dir.walkTopDown()
+                .maxDepth(4)
+                .filter { it.isFile && it.extension.equals("toml", ignoreCase = true) }
+                .sortedBy { it.path }
+                .forEach { file ->
+                    val rel = file.relativeTo(dir).invariantSeparatorsPath.removeSuffix(".toml").removeSuffix(".TOML")
+                    val cmdName = "/" + rel.replace('/', ':').lowercase().replace(Regex("[^a-z0-9_:-]+"), "-")
+                    val raw = runCatching { file.readText() }.getOrNull().orEmpty()
+                    val parsed = parseSimpleTomlCommand(raw) ?: return@forEach
+                    val title =
+                        parsed.first.ifBlank {
+                            rel.replace('/', ' ').replace('-', ' ').replaceFirstChar { it.uppercase() }
+                        }
+                    byCmd[cmdName] =
+                        DiscoveredWorkflowCommand(
+                            command = cmdName,
+                            title = title,
+                            description = parsed.second.ifBlank { "TOML command (${file.name})" },
+                            promptTemplate = parsed.third,
+                            sourcePath = file.absolutePath,
+                            sourceKind = kind,
+                        )
+                }
+        }
+
+        if (globalConfigDir != null) {
+            scanMarkdownDir(File(globalConfigDir, "workflows"), "Global")
+            scanTomlCommandsDir(File(globalConfigDir, "commands"), "Gemini CLI")
+        }
+        scanMarkdownDir(File(workspaceRoot, ".agent/workflows"), "Workspace")
+        scanMarkdownDir(File(workspaceRoot, ".clinerules/workflows"), "Cline")
+        scanMarkdownDir(File(workspaceRoot, ".claude/commands"), "Claude")
+        scanTomlCommandsDir(File(workspaceRoot, ".gemini/commands"), "Gemini CLI")
+
+        return byCmd.values.toList()
+    }
+
+    /** Discovers lifecycle hook definitions from `.agent/hooks.json`, `.gemini/hooks.json`, or `.claude/hooks.json`. */
+    fun discoverHooks(workspaceRoot: File, globalConfigDir: File? = null): List<DiscoveredHookEntry> {
+        val candidates = buildList {
+            if (globalConfigDir != null) {
+                add(File(globalConfigDir, "hooks.json"))
+            }
+            add(File(workspaceRoot, ".agent/hooks.json"))
+            add(File(workspaceRoot, ".gemini/hooks.json"))
+            add(File(workspaceRoot, ".claude/hooks.json"))
+        }
+        val out = mutableListOf<DiscoveredHookEntry>()
+        for (file in candidates) {
+            if (!file.exists() || !file.isFile) continue
+            val text = runCatching { file.readText() }.getOrNull() ?: continue
+            runCatching {
+                val rootEl = kotlinx.serialization.json.Json.parseToJsonElement(text)
+                val obj = rootEl as? kotlinx.serialization.json.JsonObject ?: return@runCatching
+                val hooksObj = (obj["hooks"] as? kotlinx.serialization.json.JsonObject) ?: obj
+                for ((rawEvent, value) in hooksObj) {
+                    val normEvent = normalizeHookEventName(rawEvent)
+                    val arr = value as? kotlinx.serialization.json.JsonArray ?: continue
+                    for (entryEl in arr) {
+                        val entryObj = entryEl as? kotlinx.serialization.json.JsonObject ?: continue
+                        val groupMatcher =
+                            (entryObj["matcher"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf {
+                                it.isNotBlank()
+                            } ?: "*"
+                        val nestedHooks = entryObj["hooks"] as? kotlinx.serialization.json.JsonArray
+                        val items =
+                            nestedHooks?.mapNotNull { it as? kotlinx.serialization.json.JsonObject } ?: listOf(entryObj)
+                        for (item in items) {
+                            val type = (item["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "command"
+                            val cmd = (item["command"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                            val pattern =
+                                (item["pattern"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                            if (cmd.isBlank() && pattern.isBlank()) continue
+                            val timeout =
+                                (item["timeout"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+                                    ?: 15_000L
+                            val desc =
+                                (item["description"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                                    ?: (item["name"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                            val matcher =
+                                (item["matcher"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: groupMatcher
+                            out.add(
+                                DiscoveredHookEntry(
+                                    event = normEvent,
+                                    matcher = matcher,
+                                    type = type,
+                                    command = cmd,
+                                    pattern = pattern,
+                                    timeoutMs = timeout.coerceIn(500L, 60_000L),
+                                    description = desc,
+                                    sourcePath = file.absolutePath,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun normalizeHookEventName(raw: String): String =
+        when (raw.trim().lowercase()) {
+            "pretooluse",
+            "beforetool",
+            "before_tool" -> "BeforeTool"
+            "posttooluse",
+            "aftertool",
+            "after_tool" -> "AfterTool"
+            "userpromptsubmit",
+            "beforeagent",
+            "before_agent" -> "BeforeAgent"
+            "stop",
+            "afteragent",
+            "after_agent" -> "AfterAgent"
+            "precompact",
+            "precompress",
+            "pre_compress" -> "PreCompress"
+            else -> raw.trim()
+        }
+
+    private fun parseSimpleTomlCommand(raw: String): Triple<String, String, String>? {
+        val multiTriple = Regex("""prompt\s*=\s*\"\"\"([\s\S]*?)\"\"\"|prompt\s*=\s*'''([\s\S]*?)'''""").find(raw)
+        val prompt =
+            if (multiTriple != null) {
+                (multiTriple.groupValues[1].ifEmpty { multiTriple.groupValues[2] }).trim()
+            } else {
+                Regex("""(?m)^prompt\s*=\s*["']([^"'\n]+)["']""").find(raw)?.groupValues?.get(1)?.trim() ?: ""
+            }
+        if (prompt.isBlank()) return null
+        val desc =
+            Regex("""(?m)^description\s*=\s*["']([^"'\n]+)["']""").find(raw)?.groupValues?.get(1)?.trim().orEmpty()
+        val title = Regex("""(?m)^title\s*=\s*["']([^"'\n]+)["']""").find(raw)?.groupValues?.get(1)?.trim().orEmpty()
+        return Triple(title, desc, prompt)
+    }
+
+    /** Bounded ASCII directory tree renderer for workspace structure previews. */
     fun renderFolderStructure(rootDir: File, maxItems: Int = 160): String {
         if (!rootDir.exists() || !rootDir.isDirectory) {
             return "(directory not found: ${rootDir.absolutePath})"
@@ -292,18 +626,23 @@ object WorkspaceDiscovery {
         return lines.joinToString("\n")
     }
 
-    /** Before/after workspace file stamp diff (from Andee DshPlan.snapshot/diff) to verify actual deliverables. */
+    /** Before/after workspace file stamp diff to verify actual deliverables. */
     fun snapshotWorkspace(rootDir: File, maxFiles: Int = 4000): Map<String, FileStamp> {
         if (!rootDir.exists() || !rootDir.isDirectory) return emptyMap()
         val out = LinkedHashMap<String, FileStamp>()
         val queue = ArrayDeque<File>().apply { add(rootDir) }
+        val visited = HashSet<String>()
         while (queue.isNotEmpty() && out.size < maxFiles) {
             val dir = queue.removeFirst()
+            val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: continue
+            if (!visited.add(canonical)) continue
             val children = dir.listFiles()?.sortedBy { it.name }.orEmpty()
             for (child in children) {
                 if (child.name in DEFAULT_EXCLUDED_DIRS || child.name == ".DS_Store") continue
                 if (child.isDirectory) {
-                    queue.add(child)
+                    if (!java.nio.file.Files.isSymbolicLink(child.toPath())) {
+                        queue.add(child)
+                    }
                 } else if (child.isFile) {
                     out[child.relativeTo(rootDir).invariantSeparatorsPath] =
                         FileStamp(child.length(), child.lastModified())
@@ -314,7 +653,11 @@ object WorkspaceDiscovery {
         return out
     }
 
-    fun diffSnapshots(before: Map<String, FileStamp>, after: Map<String, FileStamp>): List<WorkspaceChange> {
+    fun diffSnapshots(
+        before: Map<String, FileStamp>,
+        after: Map<String, FileStamp>,
+        includeDeletes: Boolean = false,
+    ): List<WorkspaceChange> {
         val created =
             after
                 .filterKeys { it !in before }
@@ -325,7 +668,14 @@ object WorkspaceDiscovery {
                 .filter { (path, stamp) -> before[path] != null && before[path] != stamp }
                 .map { (path, stamp) -> WorkspaceChange(path, stamp.size, created = false) }
                 .sortedBy { it.relativePath }
-        return created + changed
+        if (!includeDeletes) return created + changed
+        val deleted =
+            before
+                .filterKeys { it !in after }
+                .keys
+                .map { path -> WorkspaceChange(path, size = 0L, created = false, deleted = true) }
+                .sortedBy { it.relativePath }
+        return created + changed + deleted
     }
 
     internal fun resolveMarkdownImports(
@@ -383,79 +733,6 @@ object WorkspaceDiscovery {
         return map
     }
 
-    private fun walkFiltered(
-        dir: File,
-        rootDir: File,
-        ignoreMatchers: List<Regex>,
-        respectIgnore: Boolean,
-        onEntry: (File) -> Unit,
-    ) {
-        val children = dir.listFiles()?.sortedBy { it.name } ?: return
-        for (child in children) {
-            if (respectIgnore && child.isDirectory && child.name in DEFAULT_EXCLUDED_DIRS) continue
-            val rel = child.relativeTo(rootDir).invariantSeparatorsPath
-            if (respectIgnore && ignoreMatchers.any { it.matches(rel) || it.matches("$rel/") }) continue
-            onEntry(child)
-            if (child.isDirectory) {
-                walkFiltered(child, rootDir, ignoreMatchers, respectIgnore, onEntry)
-            }
-        }
-    }
-
-    private fun loadIgnoreMatchers(rootDir: File): List<Regex> {
-        val files = listOf(File(rootDir, ".gitignore"), File(rootDir, ".geminiignore"))
-        val rules = mutableListOf<Regex>()
-        for (f in files) {
-            if (!f.exists() || !f.isFile) continue
-            runCatching { f.readLines() }
-                .getOrNull()
-                ?.forEach { rawLine ->
-                    val line = rawLine.trim()
-                    if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) return@forEach
-                    rules.add(ignorePatternToRegex(line))
-                }
-        }
-        return rules
-    }
-
-    private fun ignorePatternToRegex(pattern: String): Regex {
-        val trimmed = pattern.trim().removePrefix("/")
-        val escaped = buildString {
-            if (!trimmed.contains('/')) append("(?:.*/)?")
-            var idx = 0
-            while (idx < trimmed.length) {
-                val ch = trimmed[idx]
-                if (ch == '*' && idx + 1 < trimmed.length && trimmed[idx + 1] == '*') {
-                    append(".*")
-                    idx += 2
-                    if (idx < trimmed.length && trimmed[idx] == '/') idx++
-                    continue
-                }
-                when (ch) {
-                    '*' -> append("[^/]*")
-                    '?' -> append("[^/]")
-                    '.',
-                    '(',
-                    ')',
-                    '+',
-                    '|',
-                    '^',
-                    '$',
-                    '@',
-                    '%',
-                    '{',
-                    '}',
-                    '[',
-                    ']' -> append("\\$ch")
-                    else -> append(ch)
-                }
-                idx++
-            }
-            if (trimmed.endsWith('/')) append(".*") else append("(?:/.*)?")
-        }
-        return Regex("^$escaped$")
-    }
-
     private fun buildGlobMatcher(pattern: String, caseSensitive: Boolean): java.nio.file.PathMatcher {
         val clean = pattern.trim().removePrefix("./")
         val fs = FileSystems.getDefault()
@@ -479,7 +756,7 @@ object WorkspaceDiscovery {
                 fs.getPathMatcher("glob:$raw")
             }
         return java.nio.file.PathMatcher { path ->
-            val target = if (caseSensitive) path else Path.of(path.toString().lowercase())
+            val target = if (caseSensitive) path else Paths.get(path.toString().lowercase())
             matchers.any { it.matches(target) }
         }
     }

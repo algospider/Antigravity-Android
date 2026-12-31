@@ -6,7 +6,7 @@ import java.io.File
 import kotlin.math.abs
 
 /**
- * Aider-inspired Personalized PageRank Repository Map & Multi-Language Structural Symbol Indexer in pure Kotlin.
+ * Personalized PageRank Repository Map & Multi-Language Structural Symbol Indexer in pure Kotlin.
  * Extracts classes, interfaces, objects, structs, and function declarations across Kotlin, Java, Python, TS/JS, Rust,
  * Go, C/C++, and Shell sources, builds a cross-file identifier dependency graph, ranks files using Personalized
  * PageRank biased toward active focus files, and packs top architectural signatures inside compact character budgets.
@@ -167,7 +167,10 @@ class RepoMapService(private val workspaceRootProvider: () -> File) {
         return (defs + refs).take(maxResults)
     }
 
-    /** Searches workspace files using Okapi BM25 ranking over declarations, paths, and matching snippet lines. */
+    /**
+     * Searches workspace files using `cAST`-style AST split-then-merge structural chunking (`arXiv:2506.15655v2`) +
+     * Okapi BM25 ranking so code search preserves complete function/class boundaries rather than arbitrary line cuts.
+     */
     fun semanticSearch(
         query: String,
         dirPath: String? = null,
@@ -182,33 +185,44 @@ class RepoMapService(private val workspaceRootProvider: () -> File) {
         if (files.isEmpty()) return emptyList()
 
         val queryTokens = Bm25Search.tokenize(query).toSet()
-        val docs =
-            files.mapNotNull { file ->
-                val rel = PathSafety.relativePath(root, file)
-                val lines = runCatching { file.readLines() }.getOrNull() ?: return@mapNotNull null
-                if (lines.isEmpty()) return@mapNotNull null
-                val contentText = lines.take(400).joinToString("\n")
+        val docs = mutableListOf<Bm25Search.Document<String>>()
+        for (file in files) {
+            val rel = PathSafety.relativePath(root, file)
+            val raw = runCatching { file.readText() }.getOrNull() ?: continue
+            if (raw.isBlank()) continue
+            val chunks = StructuralCodeAnalyzer.chunkFileWithAst(rel, raw, maxChunkChars = 2_200)
+            for (chunk in chunks.take(24)) {
+                val chunkLines = chunk.text.lines()
                 val bestLines =
-                    lines
+                    chunkLines
                         .mapIndexedNotNull { idx, line ->
                             val tokens = Bm25Search.tokenize(line)
                             val overlap = tokens.count { it in queryTokens }
-                            if (overlap > 0) overlap to "L${idx + 1}: ${line.trim().take(160)}" else null
+                            if (overlap > 0) overlap to "L${chunk.startLine + idx}: ${line.trim().take(160)}" else null
                         }
                         .sortedByDescending { it.first }
                         .take(5)
                         .map { it.second }
+                val header =
+                    if (chunk.symbolHint.isNotBlank() && chunk.symbolHint != rel) {
+                        "$rel (L${chunk.startLine}-L${chunk.endLine} · ${chunk.symbolHint})"
+                    } else {
+                        "$rel (L${chunk.startLine}-L${chunk.endLine})"
+                    }
                 val preview =
                     buildString {
-                            append(rel)
+                            append(header)
                             if (bestLines.isNotEmpty()) {
                                 append('\n')
                                 bestLines.forEach { append("  ").append(it).append('\n') }
                             }
                         }
                         .trimEnd()
-                Bm25Search.Document(item = preview, text = contentText, titleBoostText = rel)
+                docs.add(
+                    Bm25Search.Document(item = preview, text = chunk.text, titleBoostText = "$rel ${chunk.symbolHint}")
+                )
             }
+        }
         return Bm25Search.rankDocuments(query, docs, limit = limit)
     }
 
@@ -326,7 +340,9 @@ class RepoMapService(private val workspaceRootProvider: () -> File) {
             append("  (file)\n")
         } else {
             file.declarations.take(maxDecls).forEach { decl ->
-                append("  L").append(decl.line).append(": ").append(decl.signature).append('\n')
+                val spanSuffix =
+                    if (decl.endLineHint > decl.startLineHintSafe(decl.line)) "-${decl.endLineHint}" else ""
+                append("  L").append(decl.line).append(spanSuffix).append(": ").append(decl.signature).append('\n')
             }
             if (file.declarations.size > maxDecls) {
                 append("  ... +").append(file.declarations.size - maxDecls).append(" more symbols\n")
@@ -334,22 +350,43 @@ class RepoMapService(private val workspaceRootProvider: () -> File) {
         }
     }
 
+    private fun SymbolDeclaration.startLineHintSafe(line: Int): Int = line
+
     private fun parseDeclarations(
         ext: String,
         lines: List<String>,
         onImport: (String) -> Unit,
     ): List<SymbolDeclaration> {
         val result = mutableListOf<SymbolDeclaration>()
+        // Extract structural AST nodes first so comments, string literals, and nested block spans are accurate.
+        val joined = lines.joinToString("\n")
+        val astNodes = StructuralCodeAnalyzer.extractNodes(File("sample.$ext"), joined)
+        for ((idx, rawLine) in lines.withIndex()) {
+            val trimmed = rawLine.trim()
+            if (IMPORT_REGEX.matches(trimmed)) onImport(trimmed)
+        }
+        if (astNodes.isNotEmpty()) {
+            return astNodes.map { n ->
+                val qualifiedSig =
+                    if (n.parentName != null && !n.signature.contains(n.parentName))
+                        "${n.parentName}.${n.name} — ${n.signature}"
+                    else n.signature
+                SymbolDeclaration(
+                    kind = n.kind,
+                    name = n.name,
+                    signature = qualifiedSig.take(115),
+                    line = n.startLine,
+                    endLineHint = n.endLine,
+                )
+            }
+        }
         for ((idx, rawLine) in lines.withIndex()) {
             val lineNo = idx + 1
             val trimmed = rawLine.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
                 continue
             }
-            if (IMPORT_REGEX.matches(trimmed)) {
-                onImport(trimmed)
-                continue
-            }
+            if (IMPORT_REGEX.matches(trimmed)) continue
             val match =
                 when (ext) {
                     "py" -> PYTHON_DECL_REGEX.find(trimmed)

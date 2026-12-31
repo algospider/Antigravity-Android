@@ -1,15 +1,18 @@
 package dev.algospider.agent.kernel.agents
 
+import dev.algospider.agent.kernel.MissionWorktreeRecord
 import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.context.HistoryTurn
 import dev.algospider.agent.kernel.context.TurnRole
 import dev.algospider.agent.kernel.core.GeminiChat
 import dev.algospider.agent.kernel.core.GeminiEvent
+import dev.algospider.agent.kernel.fs.FileObservationTracker
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEvaluationRequest
 import dev.algospider.agent.kernel.policy.ToolKind
 import dev.algospider.agent.kernel.scheduler.PendingToolCall
 import dev.algospider.agent.kernel.scheduler.Scheduler
+import dev.algospider.agent.kernel.services.InjectionService
 import dev.algospider.agent.kernel.services.LoopDetectionService
 import dev.algospider.agent.kernel.services.ModelRouterService
 import dev.algospider.agent.kernel.tools.DeclarativeTool
@@ -24,7 +27,10 @@ import dev.algospider.agent.kernel.tools.strProp
 import dev.algospider.agent.llm.models.InputSchema
 import dev.algospider.agent.llm.providers.Provider
 import dev.algospider.agent.llm.providers.ProviderSetting
+import dev.algospider.agent.workspace.GitWorktreeInfo
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.JsonObject
@@ -69,7 +75,7 @@ private class CompleteTaskTool(private val onCompleted: (String) -> Unit) : Decl
 }
 
 /**
- * Port of gemini-cli `LocalAgentExecutor` (`packages/core/src/agents/local-executor.ts`):
+ * Executes an isolated subagent session cleanly:
  * 1. Derives an isolated child [MessageBus] enforcing tool allowlist.
  * 2. Builds an isolated [ToolRegistry] omitting `delegate_to_agent` (preventing nested agent recursion) and adding
  *    `complete_task`.
@@ -88,15 +94,22 @@ class LocalAgentExecutor(
         ERROR,
     }
 
-    data class SubagentOutcome(val terminateMode: TerminateMode, val reportText: String, val turnsExecuted: Int)
+    data class SubagentOutcome(
+        val terminateMode: TerminateMode,
+        val reportText: String,
+        val turnsExecuted: Int,
+        val worktreeRecord: MissionWorktreeRecord? = null,
+    )
 
     suspend fun run(
         definition: LocalAgentDefinition,
         prompt: String,
         parentContext: ToolExecutionContext,
+        isolationOverride: String? = null,
     ): SubagentOutcome {
         val instanceId = "${definition.name}_${UUID.randomUUID().toString().take(8)}"
-        val blockedForSubagent = setOf("delegate_to_agent", "dispatch_parallel_agents")
+        val blockedForSubagent =
+            setOf("delegate_to_agent", "dispatch_parallel_agents", "check_subagent_task", "cancel_subagent_task")
         val allowSet =
             definition.allowedTools.takeIf { it.isNotEmpty() }?.minus(blockedForSubagent)?.plus("complete_task")
                 ?: parentToolRegistry.getAllToolNames().filter { it !in blockedForSubagent }.toSet() + "complete_task"
@@ -111,12 +124,49 @@ class LocalAgentExecutor(
         var submittedReport: String? = null
         childRegistry.register(CompleteTaskTool { report -> submittedReport = report })
 
+        val useWorktree =
+            !definition.isReadOnly &&
+                (isolationOverride?.equals("worktree", ignoreCase = true) == true ||
+                    (isolationOverride == null && definition.isolation?.equals("worktree", ignoreCase = true) == true))
+        val mainRootPath = parentContext.workspaceRootProvider().canonicalPath
+        var worktreeInfo: GitWorktreeInfo? = null
+        var worktreeDir: File? = null
+        if (useWorktree) {
+            try {
+                val safeSlug = definition.name.lowercase().replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
+                val branchName = "ag/${safeSlug.ifEmpty { "worker" }}-${instanceId.takeLast(8)}"
+                val wtDir = File(parentContext.worktreesDirProvider(), instanceId)
+                worktreeInfo = parentContext.gitEngine.createIsolatedWorktree(mainRootPath, branchName, wtDir)
+                worktreeDir = wtDir
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                return SubagentOutcome(
+                    terminateMode = TerminateMode.ERROR,
+                    reportText = "Failed to provision isolated worktree for '${definition.name}': ${t.message}",
+                    turnsExecuted = 0,
+                )
+            }
+        }
+
+        val childInjectionService = InjectionService()
         val childContext =
-            parentContext.copy(
-                messageBus = derivedBus,
-                isSubagent = true,
-                fileObservationTracker = parentContext.fileObservationTracker.forkSnapshot(),
-            )
+            if (worktreeDir != null) {
+                parentContext.copy(
+                    workspaceRootProvider = { worktreeDir },
+                    messageBus = derivedBus,
+                    injectionService = childInjectionService,
+                    isSubagent = true,
+                    fileObservationTracker = FileObservationTracker(),
+                )
+            } else {
+                parentContext.copy(
+                    messageBus = derivedBus,
+                    injectionService = childInjectionService,
+                    isSubagent = true,
+                    fileObservationTracker = parentContext.fileObservationTracker.forkSnapshot(),
+                )
+            }
 
         // Active elapsed clock that pauses cleanly during user confirmations.
         val activeElapsedMs = AtomicLong(0L)
@@ -124,12 +174,15 @@ class LocalAgentExecutor(
         val maxTimeMs = definition.maxTimeMinutes.toLong().coerceAtLeast(1L) * 60_000L
 
         val routedRouter = modelRouter.forSubagentOverride(definition.modelOverride)
-        val chat = GeminiChat(providerResolver = providerResolver, modelRouter = routedRouter)
+        val chat =
+            GeminiChat(providerResolver = providerResolver, modelRouter = routedRouter).apply {
+                promptCacheKey = instanceId
+            }
         val approvalMode = parentContext.policyEngine.approvalMode
         chat.systemInstruction = buildString {
             appendLine(definition.systemPrompt)
             appendLine()
-            appendLine("Workspace root: ${parentContext.workspaceRootProvider().absolutePath}")
+            appendLine("Workspace root: ${childContext.workspaceRootProvider().absolutePath}")
             appendLine("When done, ALWAYS call `complete_task` with your complete verified report.")
         }
         chat.tools = childRegistry.toProviderTools(approvalMode = approvalMode, includeSubagentTool = false)
@@ -137,6 +190,7 @@ class LocalAgentExecutor(
         val scheduler =
             Scheduler(
                 toolRegistry = childRegistry,
+                hookSystem = childContext.hookSystem,
                 onConfirmationWaitChanged = { waiting -> waitingForUser.set(waiting) },
             )
         val loopDetector = LoopDetectionService()
@@ -287,7 +341,7 @@ class LocalAgentExecutor(
                         isError = o.result.isError,
                     )
                 }
-            val injected = parentContext.injectionService.drainAndFormatForModel()
+            val injected = childContext.injectionService.drainAndFormatForModel()
             nextTurnInput =
                 HistoryTurn(
                     role = TurnRole.USER,
@@ -323,7 +377,44 @@ class LocalAgentExecutor(
             }
         }
 
-        val finalReport = submittedReport ?: lastAssistantText.ifBlank { "Subagent completed without explicit report." }
+        val rawReport = submittedReport ?: lastAssistantText.ifBlank { "Subagent completed without explicit report." }
+        var createdWorktreeRecord: MissionWorktreeRecord? = null
+        val wtDirSnapshot = worktreeDir
+        val wtInfoSnapshot = worktreeInfo
+        val finalReport =
+            if (wtDirSnapshot != null && wtInfoSnapshot != null) {
+                val diff =
+                    runCatching { parentContext.gitEngine.inspectIsolatedDiff(mainRootPath, wtDirSnapshot) }.getOrNull()
+                if (diff == null || diff.changes.isEmpty()) {
+                    runCatching { parentContext.gitEngine.removeWorktree(mainRootPath, wtDirSnapshot, force = true) }
+                    rawReport
+                } else {
+                    val rec =
+                        MissionWorktreeRecord(
+                            id = instanceId,
+                            runId = instanceId,
+                            branchName = wtInfoSnapshot.branch,
+                            worktreePath = wtDirSnapshot.absolutePath,
+                            agentRole = definition.name,
+                            isShadowCopy = wtInfoSnapshot.isShadowCopy,
+                            changedFiles = diff.changes.map { "${it.type} ${it.file}" },
+                        )
+                    createdWorktreeRecord = rec
+                    parentContext.onWorktreeCreated(rec)
+                    buildString {
+                        appendLine(rawReport)
+                        appendLine()
+                        appendLine("[Isolated Worktree Ready]")
+                        appendLine(
+                            "- Branch: ${rec.branchName} (${if (rec.isShadowCopy) "shadow-copy" else "git-worktree"})"
+                        )
+                        appendLine("- Path: ${rec.worktreePath}")
+                        append("- Changed (${rec.changedFiles.size}): ${rec.changedFiles.take(16).joinToString(", ")}")
+                    }
+                }
+            } else {
+                rawReport
+            }
         val mode =
             when {
                 submittedReport != null -> TerminateMode.GOAL
@@ -339,6 +430,11 @@ class LocalAgentExecutor(
                 instanceId = instanceId,
             )
         )
-        return SubagentOutcome(terminateMode = mode, reportText = finalReport, turnsExecuted = turns)
+        return SubagentOutcome(
+            terminateMode = mode,
+            reportText = finalReport,
+            turnsExecuted = turns,
+            worktreeRecord = createdWorktreeRecord,
+        )
     }
 }

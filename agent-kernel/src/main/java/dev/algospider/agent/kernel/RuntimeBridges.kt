@@ -4,6 +4,8 @@ import dev.algospider.agent.browser.BrowserSessionController
 import dev.algospider.agent.browser.BrowserUiState
 import dev.algospider.agent.llm.models.Tool
 import dev.algospider.agent.mcp.DynamicMcpClient
+import dev.algospider.agent.mcp.McpDiscoveredPrompt
+import dev.algospider.agent.mcp.McpDiscoveredResource
 import dev.algospider.agent.mcp.McpDiscoveredTool
 import dev.algospider.agent.terminal.runtime.BackgroundServerInfo
 import dev.algospider.agent.terminal.runtime.ShellMode
@@ -47,12 +49,78 @@ interface BrowserBridge {
     suspend fun agentNavigate(url: String): String
 
     suspend fun agentEvaluateJs(script: String, statusLabel: String): String
+
+    suspend fun agentSnapshot(
+        maxChars: Int = 18_000,
+        includeBoxes: Boolean = false,
+        diffIfSameUrl: Boolean = true,
+    ): String =
+        agentEvaluateJs(
+            "(() => JSON.stringify({ url: location.href, title: document.title, text: (document.body?.innerText || '').slice(0,2500) }))()",
+            "Inspecting page",
+        )
+
+    suspend fun agentClick(target: String): String =
+        agentEvaluateJs(dev.algospider.agent.browser.BrowserDomBridge.buildClickScript(target), "Clicking $target")
+
+    suspend fun agentType(target: String, text: String, submitEnter: Boolean = false): String =
+        agentEvaluateJs(
+            dev.algospider.agent.browser.BrowserDomBridge.buildTypeScript(target, text, submitEnter),
+            "Typing into $target",
+        )
+
+    suspend fun agentWaitFor(
+        text: String? = null,
+        textGone: String? = null,
+        selector: String? = null,
+        timeoutMs: Long = 10_000L,
+        waitDomStable: Boolean = false,
+    ): String = "Wait unsupported on stub bridge"
+
+    suspend fun agentCaptureScreenshotBase64(maxWidthPx: Int = 1080): Pair<String, String>? = null
+
+    suspend fun agentExtractReadableMarkdown(maxChars: Int = 20_000): String =
+        agentEvaluateJs(
+            "(() => document.body ? document.body.innerText.slice(0, $maxChars) : '')()",
+            "Extracting readable page text",
+        )
+
+    suspend fun agentRenderHtmlForUrl(url: String): String? {
+        val nav = agentNavigate(url)
+        if (nav.startsWith("PAUSED:") || nav.startsWith("error:")) return null
+        val raw =
+            agentEvaluateJs(
+                "(() => document.documentElement ? document.documentElement.outerHTML : '')()",
+                "Reading rendered DOM",
+            )
+        if (raw.startsWith("PAUSED:") || raw.startsWith("error:") || raw == "null") return null
+        return runCatching { org.json.JSONObject("{\"v\":$raw}").getString("v") }.getOrDefault(raw)
+    }
+
+    fun formatNetworkLogs(errorsOnly: Boolean = true, limit: Int = 40): String = "No failed network requests recorded."
+
+    fun releaseAgentControl() {}
 }
 
 interface McpBridge {
     fun getDiscoveredTools(): List<McpDiscoveredTool>
 
     fun buildLlmTools(): List<Tool>
+
+    fun getDiscoveredResources(): List<McpDiscoveredResource> = emptyList()
+
+    fun getDiscoveredPrompts(): List<McpDiscoveredPrompt> = emptyList()
+
+    fun getServerInstructions(): Map<String, String> = emptyMap()
+
+    suspend fun readResource(serverId: String, uri: String): Result<String> =
+        Result.failure(UnsupportedOperationException("MCP resource read unavailable"))
+
+    suspend fun getPrompt(
+        serverId: String,
+        promptName: String,
+        arguments: Map<String, String> = emptyMap(),
+    ): Result<String> = Result.failure(UnsupportedOperationException("MCP prompt lookup unavailable"))
 }
 
 fun TerminalRuntime.asShellBridge(): ShellBridge =
@@ -102,6 +170,38 @@ fun BrowserSessionController.asBrowserBridge(): BrowserBridge =
 
         override suspend fun agentEvaluateJs(script: String, statusLabel: String): String =
             this@asBrowserBridge.agentEvaluateJs(script, statusLabel)
+
+        override suspend fun agentSnapshot(maxChars: Int, includeBoxes: Boolean, diffIfSameUrl: Boolean): String =
+            this@asBrowserBridge.agentSnapshot(maxChars, includeBoxes, diffIfSameUrl)
+
+        override suspend fun agentClick(target: String): String = this@asBrowserBridge.agentClick(target)
+
+        override suspend fun agentType(target: String, text: String, submitEnter: Boolean): String =
+            this@asBrowserBridge.agentType(target, text, submitEnter)
+
+        override suspend fun agentWaitFor(
+            text: String?,
+            textGone: String?,
+            selector: String?,
+            timeoutMs: Long,
+            waitDomStable: Boolean,
+        ): String = this@asBrowserBridge.agentWaitFor(text, textGone, selector, timeoutMs, waitDomStable)
+
+        override suspend fun agentCaptureScreenshotBase64(maxWidthPx: Int): Pair<String, String>? =
+            this@asBrowserBridge.agentCaptureScreenshotBase64(maxWidthPx)
+
+        override suspend fun agentExtractReadableMarkdown(maxChars: Int): String =
+            this@asBrowserBridge.agentExtractReadableMarkdown(maxChars)
+
+        override suspend fun agentRenderHtmlForUrl(url: String): String? =
+            this@asBrowserBridge.agentRenderHtmlForUrl(url)
+
+        override fun formatNetworkLogs(errorsOnly: Boolean, limit: Int): String =
+            this@asBrowserBridge.formatNetworkLogs(errorsOnly, limit)
+
+        override fun releaseAgentControl() {
+            this@asBrowserBridge.releaseAgentControl()
+        }
     }
 
 fun DynamicMcpClient.asMcpBridge(): McpBridge =
@@ -109,4 +209,19 @@ fun DynamicMcpClient.asMcpBridge(): McpBridge =
         override fun getDiscoveredTools(): List<McpDiscoveredTool> = this@asMcpBridge.getDiscoveredTools()
 
         override fun buildLlmTools(): List<Tool> = this@asMcpBridge.buildLlmTools()
+
+        override fun getDiscoveredResources(): List<McpDiscoveredResource> = this@asMcpBridge.getDiscoveredResources()
+
+        override fun getDiscoveredPrompts(): List<McpDiscoveredPrompt> = this@asMcpBridge.getDiscoveredPrompts()
+
+        override fun getServerInstructions(): Map<String, String> = this@asMcpBridge.getServerInstructions()
+
+        override suspend fun readResource(serverId: String, uri: String): Result<String> =
+            this@asMcpBridge.readResource(serverId, uri)
+
+        override suspend fun getPrompt(
+            serverId: String,
+            promptName: String,
+            arguments: Map<String, String>,
+        ): Result<String> = this@asMcpBridge.getPrompt(serverId, promptName, arguments)
     }

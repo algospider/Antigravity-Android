@@ -1,6 +1,7 @@
 package dev.algospider.agent.kernel
 
 import dev.algospider.agent.kernel.confirmation.QuestionSpec
+import dev.algospider.agent.kernel.fs.TurnDiffFileEntry
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import kotlinx.serialization.Serializable
 
@@ -95,6 +96,8 @@ sealed interface TimelineEntry {
         val text: String,
         val attachmentLabels: List<String> = emptyList(),
         val mode: AgentMode = AgentMode.PLANNING,
+        val turnIndex: Int = 0,
+        val checkpointId: String? = null,
         override val timestamp: Long = System.currentTimeMillis(),
     ) : TimelineEntry
 
@@ -203,6 +206,16 @@ sealed interface TimelineEntry {
         val message: String,
         override val timestamp: Long = System.currentTimeMillis(),
     ) : TimelineEntry
+
+    @Serializable
+    data class TurnDiffEntry(
+        override val id: String,
+        val files: List<TurnDiffFileEntry> = emptyList(),
+        val totalAdded: Int = 0,
+        val totalRemoved: Int = 0,
+        val unifiedDiff: String = "",
+        override val timestamp: Long = System.currentTimeMillis(),
+    ) : TimelineEntry
 }
 
 sealed interface NeedsYouGate {
@@ -223,6 +236,8 @@ sealed interface NeedsYouGate {
         val mcpServerName: String? = null,
         val canSaveAlwaysRule: Boolean = true,
         val subagentName: String? = null,
+        val allowPrefixPreview: String? = null,
+        val shellWarningFlags: List<String> = emptyList(),
     ) : NeedsYouGate
 
     data class UserQuestion(
@@ -265,6 +280,8 @@ enum class ContextAttachmentKind {
     TERMINAL,
     BROWSER,
     CHANGES,
+    MCP_RESOURCE,
+    CHECKPOINT,
 }
 
 data class ContextAttachment(
@@ -274,7 +291,65 @@ data class ContextAttachment(
     val refPath: String? = null,
 )
 
-data class SlashAction(val command: String, val title: String, val description: String, val promptTemplate: String)
+@Serializable
+enum class SlashCommandSource {
+    BUILTIN,
+    WORKSPACE_WORKFLOW,
+    GLOBAL_COMMAND,
+    MCP_PROMPT,
+}
+
+data class SlashAction(
+    val command: String,
+    val title: String,
+    val description: String,
+    val promptTemplate: String,
+    val source: SlashCommandSource = SlashCommandSource.BUILTIN,
+    val mcpServerId: String? = null,
+    val mcpPromptName: String? = null,
+)
+
+@Serializable
+enum class RewindMode {
+    RESTORE_FILES_ONLY,
+    REWIND_CONVERSATION_ONLY,
+    REWIND_FILES_AND_CONVERSATION,
+}
+
+data class RewindResult(
+    val missionId: String,
+    val mode: RewindMode,
+    val restoredFiles: List<String> = emptyList(),
+    val deletedFiles: List<String> = emptyList(),
+    val prefillPrompt: String = "",
+    val summary: String,
+)
+
+@Serializable
+data class DeveloperContextSnapshot(
+    val workspaceName: String = "",
+    val workspaceRootPath: String = "",
+    val storageTierSummary: String = "",
+    val gitBranch: String = "",
+    val gitDirtyCount: Int = 0,
+    val openEditorPath: String = "",
+    val openEditorDirty: Boolean = false,
+    val previewServerUrl: String = "",
+    val recentTerminalHint: String = "",
+)
+
+@Serializable
+data class MissionWorktreeRecord(
+    val id: String,
+    val runId: String,
+    val branchName: String,
+    val worktreePath: String,
+    val agentRole: String,
+    val isShadowCopy: Boolean = false,
+    val changedFiles: List<String> = emptyList(),
+    val merged: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+)
 
 @Serializable
 data class MissionRecord(
@@ -295,6 +370,14 @@ data class MissionRecord(
     val tasks: List<TaskItem> = emptyList(),
     val modelDisplayName: String = "",
     val totalTokens: Int = 0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cachedTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    val reasoningTokens: Int = 0,
+    val costUsd: Double = 0.0,
     val estimatedContextTokens: Int = 0,
     val contextWindowLimit: Int = 1_048_576,
+    val parentMissionId: String? = null,
+    val activeWorktrees: List<MissionWorktreeRecord> = emptyList(),
 )

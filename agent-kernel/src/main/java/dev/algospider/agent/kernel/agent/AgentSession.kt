@@ -9,6 +9,7 @@ import dev.algospider.agent.kernel.context.ChatCompressionService
 import dev.algospider.agent.kernel.context.HistoryPart
 import dev.algospider.agent.kernel.core.ClientTurnEvent
 import dev.algospider.agent.kernel.core.GeminiClient
+import dev.algospider.agent.kernel.fs.TurnDiffSummary
 import dev.algospider.agent.kernel.policy.ApprovalMode
 import dev.algospider.agent.kernel.policy.PolicyEngine
 import dev.algospider.agent.kernel.scheduler.SchedulerEvent
@@ -87,6 +88,7 @@ sealed interface AgentSessionEvent {
         val turnsExecuted: Int,
         val verifiedFilesChanged: List<String>,
         val modelId: String,
+        val turnDiff: TurnDiffSummary? = null,
     ) : AgentSessionEvent
 
     data class AgentError(override val sessionId: String, val message: String, val throwable: Throwable? = null) :
@@ -94,9 +96,8 @@ sealed interface AgentSessionEvent {
 }
 
 /**
- * Port of gemini-cli `AgentSession` / `AgentProtocol`: unified event-driven session controller supporting streaming,
- * live steering (`steer`), confirmation resolution, explicit context compression (`compressNow`), and approval mode
- * updates.
+ * Unified event-driven session controller supporting streaming, live steering (`steer`), confirmation resolution,
+ * explicit context compression (`compressNow`), and approval mode updates.
  */
 class AgentSession(
     val sessionId: String,
@@ -141,10 +142,12 @@ class AgentSession(
         mediaParts: List<HistoryPart.InlineMedia> = emptyList(),
         activeTodosSummary: String = "",
         resumedInterruptionNotice: String = "",
+        developerContextBlock: String = "",
         reasoningLevel: ReasoningLevel = ReasoningLevel.MEDIUM,
         enableTopicNarration: Boolean = true,
         excludedTools: Set<String> = emptySet(),
         customSystemPromptOverride: String? = null,
+        enableAutonomousGoalReview: Boolean = false,
         toolContext: ToolExecutionContext,
         onEvent: suspend (AgentSessionEvent) -> Unit = {},
     ) {
@@ -162,10 +165,12 @@ class AgentSession(
                     mediaParts = mediaParts,
                     activeTodosSummary = activeTodosSummary,
                     resumedInterruptionNotice = resumedInterruptionNotice,
+                    developerContextBlock = developerContextBlock,
                     reasoningLevel = reasoningLevel,
                     enableTopicNarration = enableTopicNarration,
                     excludedTools = excludedTools,
                     customSystemPromptOverride = customSystemPromptOverride,
+                    enableAutonomousGoalReview = enableAutonomousGoalReview,
                     toolContext = toolContext,
                 )
                 .collect { ev ->
@@ -209,6 +214,7 @@ class AgentSession(
                                     turnsExecuted = ev.turnsExecuted,
                                     verifiedFilesChanged = ev.verifiedFilesChanged,
                                     modelId = ev.modelId,
+                                    turnDiff = ev.turnDiff,
                                 )
                         }
                     if (sessionEv != null) {

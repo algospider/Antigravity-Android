@@ -6,10 +6,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.LinkProperties
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
-import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
@@ -21,23 +21,26 @@ import dev.algospider.agent.terminal.pty.TerminalSession
 import dev.algospider.agent.terminal.pty.TerminalSessionClient
 import dev.algospider.agent.terminal.view.TerminalView
 import java.io.File
-import java.lang.ref.WeakReference
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,30 +96,29 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val installer = RootfsInstaller(appContext, httpClient)
-    private val warmWorker by lazy {
-        ProotWarmWorker(
-            workerRootDir = File(TerminalPaths.tmpDir(appContext), "ag_worker"),
+    private val dnsSync = GuestNetworkDnsSync(appContext, scope)
+    private val shims = GuestToolchainShims(appContext) { dnsSync.syncNow() }
+    private val commandBuilder = ProotCommandBuilder(appContext, installer, shims) { hasStorageAccess() }
+    private val sessionManager = TerminalSessionManager()
+    private val initialTabRequested = AtomicBoolean(false)
+
+    private val warmWorkers by lazy {
+        WarmWorkerPool(
+            workerPoolRoot = TerminalPaths.workerDir(appContext),
             privateDir = appContext.filesDir?.parentFile,
-            processBuilderFactory = { workDir, guestCommandArgs ->
-                buildProotRsProcessBuilder(workDir, guestCommandArgs)
-            },
-        )
+        ) { workDir, guestCommandArgs ->
+            commandBuilder.buildProotRsProcessBuilder(workDir, guestCommandArgs, nonInteractive = true)
+        }
     }
 
-    private val sessions = linkedMapOf<String, TerminalSession>()
     private val backgroundProcesses = ConcurrentHashMap<String, Process>()
-    private var attachedTerminalView: WeakReference<TerminalView>? = null
-    private var serviceBinder: TerminalSessionService.LocalBinder? = null
-
     private val transcriptBuffer = ArrayDeque<String>()
     private val transcriptLock = Any()
     private val maxTranscriptLines = 450
 
-    private val _tabs = MutableStateFlow<List<TerminalTabInfo>>(emptyList())
-    val tabs: StateFlow<List<TerminalTabInfo>> = _tabs.asStateFlow()
-
-    private val _activeTabId = MutableStateFlow<String?>(null)
-    val activeTabId: StateFlow<String?> = _activeTabId.asStateFlow()
+    val tabs: StateFlow<List<TerminalTabInfo>> = sessionManager.tabs
+    val activeTabId: StateFlow<String?> = sessionManager.activeTabId
+    val screenRevision: StateFlow<Int> = sessionManager.screenRevision
 
     private val _preferredMode =
         MutableStateFlow(if (TerminalPaths.isSandboxReady(appContext)) ShellMode.UBUNTU_PROOT else ShellMode.HOST_SH)
@@ -137,87 +139,122 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private val _backgroundServers = MutableStateFlow<List<BackgroundServerInfo>>(emptyList())
     val backgroundServers: StateFlow<List<BackgroundServerInfo>> = _backgroundServers.asStateFlow()
 
-    private val _screenRevision = MutableStateFlow(0)
-    val screenRevision: StateFlow<Int> = _screenRevision.asStateFlow()
-
     private val _backendSummary = MutableStateFlow(computeBackendSummary(allowBlockingProbe = false))
     val backendSummary: StateFlow<String> = _backendSummary.asStateFlow()
 
-    private val _installedToolchains = MutableStateFlow(scanInstalledToolchains())
+    private val _installedToolchains = MutableStateFlow<Set<LinuxToolchainPreset>>(emptySet())
     val installedToolchains: StateFlow<Set<LinuxToolchainPreset>> = _installedToolchains.asStateFlow()
 
     private val _shellDiagnostics = MutableStateFlow<List<ShellDiagnosticEntry>>(emptyList())
     val shellDiagnostics: StateFlow<List<ShellDiagnosticEntry>> = _shellDiagnostics.asStateFlow()
 
+    private val _storageAccessGranted = MutableStateFlow(false)
+    val storageAccessGranted: StateFlow<Boolean> = _storageAccessGranted.asStateFlow()
+
+    private val _lastFailureDiagnosis = MutableStateFlow<TerminalFailureDiagnosis?>(null)
+    val lastFailureDiagnosis: StateFlow<TerminalFailureDiagnosis?> = _lastFailureDiagnosis.asStateFlow()
+
     @Volatile private var pendingSandboxInstallCallback: ((Boolean) -> Unit)? = null
+    @Volatile private var lastObservedStorageAccess: Boolean = false
+    @Volatile var onBackgroundProcessEvent: ((String) -> Unit)? = null
+    @Volatile private var lastInspectMs = 0L
 
     init {
         scope.launch {
+            val access = hasStorageAccess()
+            lastObservedStorageAccess = access
+            _storageAccessGranted.value = access
             runCatching { installer.probeProotSupport() }
+            runCatching { installer.stageAssets() }
+            runCatching { shims.ensurePrepared() }
             _backendSummary.value = computeBackendSummary(allowBlockingProbe = true)
-            _installedToolchains.value = scanInstalledToolchains()
+            _installedToolchains.value = shims.scanInstalledToolchains()
+            dnsSync.syncNow()
+            HeadTailOutputBuffer.cleanupOldCaptures(captureDir())
         }
+        dnsSync.register()
     }
 
     private val sessionClient =
         object : TerminalSessionClient {
             override fun onTextChanged(changedSession: TerminalSession) {
-                if (sessions[_activeTabId.value] === changedSession) {
-                    attachedTerminalView?.get()?.onScreenUpdated()
+                if (sessionManager.getActiveSession() === changedSession) {
+                    sessionManager.getAttachedView()?.onScreenUpdated()
                 }
-                val entry = sessions.entries.firstOrNull { it.value === changedSession }
+                val entry = sessionManager.findBySession(changedSession)
                 if (entry != null) {
                     val pts = runCatching { changedSession.getPtsDeviceName() }.getOrNull()
                     if (!pts.isNullOrBlank()) {
-                        _tabs.value =
-                            _tabs.value.map {
-                                if (it.id == entry.key && it.ptsDevice == null) it.copy(ptsDevice = pts) else it
-                            }
+                        sessionManager.updatePtsIfMissing(entry.key, pts)
                     }
                 }
-                _screenRevision.value = _screenRevision.value + 1
+                sessionManager.bumpScreenRevision()
                 inspectSessionTranscript(changedSession)
             }
 
             override fun onTitleChanged(changedSession: TerminalSession) {
                 val newTitle = changedSession.title?.trim().orEmpty()
                 if (newTitle.isNotEmpty()) {
-                    val entry = sessions.entries.firstOrNull { it.value === changedSession } ?: return
-                    _tabs.value = _tabs.value.map { if (it.id == entry.key) it.copy(title = newTitle.take(28)) else it }
+                    val entry = sessionManager.findBySession(changedSession) ?: return
+                    sessionManager.renameTab(entry.key, newTitle)
                 }
             }
 
             override fun onSessionFinished(finishedSession: TerminalSession) {
-                val entry = sessions.entries.firstOrNull { it.value === finishedSession }
+                val entry = sessionManager.findBySession(finishedSession)
                 val wasSetup = finishedSession.mSessionName == SETUP_SESSION_NAME
                 val code = finishedSession.exitStatus
                 if (entry != null) {
-                    _tabs.value =
-                        _tabs.value.map { if (it.id == entry.key) it.copy(isRunning = false, exitCode = code) else it }
+                    val tabInfo = tabs.value.firstOrNull { it.id == entry.key }
+                    val tabTitle = tabInfo?.title ?: finishedSession.title ?: "Shell"
+                    sessionManager.markFinished(entry.key, code)
+                    if (!wasSetup && code != 0) {
+                        scope.launch(Dispatchers.Default) {
+                            val tailText =
+                                runCatching {
+                                        val emu = finishedSession.emulator
+                                        if (emu != null) {
+                                            synchronized(emu) { emu.screen.getTranscriptTextWithoutJoinedLines() }
+                                        } else {
+                                            ""
+                                        }
+                                    }
+                                    .getOrDefault("")
+                                    .takeLast(1800)
+                            val diag =
+                                TerminalStoragePolicy.diagnoseFailure(
+                                    outputText = tailText,
+                                    errorText = "",
+                                    workDirPath = tabInfo?.workDir,
+                                    hasFullStorage = hasStorageAccess(),
+                                    exitCode = code,
+                                    timedOut = false,
+                                    privateRootPath = appContext.filesDir?.parentFile?.absolutePath,
+                                )
+                            if (diag != null) {
+                                _lastFailureDiagnosis.value = diag
+                                onBackgroundProcessEvent?.invoke("Shell '$tabTitle': ${diag.title}. ${diag.actionHint}")
+                            } else {
+                                onBackgroundProcessEvent?.invoke("Background shell '$tabTitle' exited with code $code.")
+                            }
+                        }
+                    }
                 }
                 if (wasSetup) {
                     val ready = TerminalPaths.isSandboxReady(appContext)
                     if (ready) {
-                        _sandboxStatus.value = SandboxStatus.READY
-                        _sandboxStatusMessage.value = "Ubuntu Linux ready (${computeProotLabel()})"
-                        _preferredMode.value = ShellMode.UBUNTU_PROOT
-                        _backendSummary.value = computeBackendSummary()
-                        _installedToolchains.value = scanInstalledToolchains()
+                        finalizeSandboxReady()
                     } else {
                         _sandboxStatus.value = SandboxStatus.FAILED
                         _sandboxStatusMessage.value = "Linux sandbox setup did not complete. Host shell remains ready."
-                    }
-                    val cb = pendingSandboxInstallCallback
-                    pendingSandboxInstallCallback = null
-                    if (cb != null) {
-                        scope.launch(Dispatchers.Main) { cb(ready) }
+                        dispatchPendingSetupCallback(false)
                     }
                 }
             }
 
             override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
                 val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("Antigravity Terminal", text))
+                cm.setPrimaryClip(ClipData.newPlainText("Botix Terminal", text))
             }
 
             override fun onPasteTextFromClipboard(session: TerminalSession?) {
@@ -263,15 +300,10 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             }
         }
 
-    fun bindService(binder: TerminalSessionService.LocalBinder?) {
-        serviceBinder = binder
-        val svc = binder?.getService() ?: return
-        sessions.forEach { (id, session) -> if (session.isRunning) svc.trackSession(id, session) }
-    }
+    fun bindService(binder: TerminalSessionService.LocalBinder?) = sessionManager.bindService(binder)
 
-    fun updateServiceActiveMissions(count: Int, summary: String? = null) {
-        serviceBinder?.getService()?.updateActiveMissions(count, summary)
-    }
+    fun updateServiceActiveMissions(count: Int, summary: String? = null) =
+        sessionManager.updateActiveMissions(count, summary)
 
     fun formatShellDiagnosticsReport(onlyFailures: Boolean = false, limit: Int = 25): String {
         val entries =
@@ -279,7 +311,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 .let { list -> if (onlyFailures) list.filter { it.failed } else list }
                 .takeLast(limit)
         if (entries.isEmpty()) {
-            val workerErr = warmWorker.lastBootError
+            val workerErr = warmWorkers.lastBootError
             return buildString {
                 append(
                     if (onlyFailures) "No failed shell commands recorded in this session."
@@ -290,10 +322,9 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 }
             }
         }
-        val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
         return buildString {
                 entries.reversed().forEach { e ->
-                    val ts = fmt.format(Date(e.timestampMs))
+                    val ts = TIME_FORMATTER.format(Instant.ofEpochMilli(e.timestampMs).atZone(ZoneId.systemDefault()))
                     val status =
                         when {
                             e.timedOut -> "TIMEOUT"
@@ -302,12 +333,8 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                         }
                     appendLine("[$ts] [$status] (${e.runtimePath}, ${e.durationMs}ms) cwd=${e.workDir}")
                     appendLine("  $ ${e.command}")
-                    if (e.errorSummary.isNotBlank()) {
-                        appendLine("  err: ${e.errorSummary}")
-                    }
-                    if (e.failed && e.outputPreview.isNotBlank()) {
-                        appendLine("  out: ${e.outputPreview}")
-                    }
+                    if (e.errorSummary.isNotBlank()) appendLine("  err: ${e.errorSummary}")
+                    if (e.failed && e.outputPreview.isNotBlank()) appendLine("  out: ${e.outputPreview}")
                 }
             }
             .trimEnd()
@@ -319,64 +346,77 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     private fun recordShellDiagnostic(entry: ShellDiagnosticEntry) {
-        val updated = (_shellDiagnostics.value + entry).takeLast(60)
-        _shellDiagnostics.value = updated
+        val sanitized =
+            entry.copy(
+                command = EnvironmentSanitizer.redactSecrets(entry.command),
+                errorSummary = EnvironmentSanitizer.redactSecrets(entry.errorSummary),
+                outputPreview = EnvironmentSanitizer.redactSecrets(entry.outputPreview),
+            )
+        _shellDiagnostics.update { current -> (current + sanitized).takeLast(60) }
         runCatching {
             val logFile = File(TerminalPaths.localDir(appContext), "shell-diagnostics.log")
-            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val ts =
+                LOG_TIME_FORMATTER.format(Instant.ofEpochMilli(sanitized.timestampMs).atZone(ZoneId.systemDefault()))
             val line =
-                "[${fmt.format(Date(entry.timestampMs))}] rc=${entry.exitCode} timedOut=${entry.timedOut} " +
-                    "mode=${entry.runtimePath} ${entry.durationMs}ms cwd=${entry.workDir} cmd=${entry.command.replace('\n', ' ')} " +
-                    "err=${entry.errorSummary.replace('\n', ' ')}\n"
+                "[$ts] rc=${sanitized.exitCode} timedOut=${sanitized.timedOut} mode=${sanitized.runtimePath} " +
+                    "${sanitized.durationMs}ms cwd=${sanitized.workDir} cmd=${sanitized.command.replace('\n', ' ')} " +
+                    "err=${sanitized.errorSummary.replace('\n', ' ')}\n"
             logFile.appendText(line)
         }
     }
 
     fun attachTerminalView(view: TerminalView) {
-        attachedTerminalView = WeakReference(view)
-        val active = getOrCreateActiveSession()
-        if (active != null && view.mTermSession !== active) {
-            view.attachSession(active)
+        sessionManager.attachView(view)
+        val existing = sessionManager.getActiveSession()
+        if (existing != null) {
+            if (view.mTermSession !== existing) {
+                view.attachSession(existing)
+            }
+            return
+        }
+        // Prepare PRoot/rootfs assets & probes off Main thread before creating the initial interactive tab.
+        if (initialTabRequested.compareAndSet(false, true)) {
+            scope.launch {
+                installer.stageAssets()
+                if (_preferredMode.value == ShellMode.UBUNTU_PROOT) shims.ensurePrepared()
+                withContext(Dispatchers.Main) {
+                    if (sessionManager.getActiveSession() == null) {
+                        createTab(mode = _preferredMode.value)
+                    }
+                    initialTabRequested.set(false)
+                }
+            }
         }
     }
 
-    /** Focuses the attached [TerminalView] and opens/restarts the soft keyboard reliably. */
     fun focusAndShowKeyboard(restartInput: Boolean = false) {
-        val view = attachedTerminalView?.get() ?: return
+        val view = sessionManager.getAttachedView() ?: return
         view.post {
             view.isFocusable = true
             view.isFocusableInTouchMode = true
             view.requestFocusFromTouch()
             view.requestFocus()
             val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            if (restartInput || !imm.isActive(view)) {
-                imm.restartInput(view)
-            }
+            if (restartInput || !imm.isActive(view)) imm.restartInput(view)
             imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
     fun toggleSoftKeyboard() {
-        val view = attachedTerminalView?.get() ?: return
+        val view = sessionManager.getAttachedView() ?: return
         view.post {
             view.isFocusable = true
             view.isFocusableInTouchMode = true
             view.requestFocusFromTouch()
             view.requestFocus()
             val imm = appContext.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            if (!imm.isActive(view)) {
-                imm.restartInput(view)
-            }
+            if (!imm.isActive(view)) imm.restartInput(view)
             @Suppress("DEPRECATION") imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
         }
     }
 
-    fun getOrCreateActiveSession(): TerminalSession? {
-        val currentId = _activeTabId.value
-        val existing = currentId?.let { sessions[it] }
-        if (existing != null) return existing
-        return createTab(mode = _preferredMode.value)
-    }
+    fun getOrCreateActiveSession(): TerminalSession? =
+        sessionManager.getActiveSession() ?: createTab(mode = _preferredMode.value)
 
     fun createTab(
         mode: ShellMode = _preferredMode.value,
@@ -385,41 +425,54 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         startupCommand: String? = null,
     ): TerminalSession {
         val resolvedMode =
-            if (mode == ShellMode.UBUNTU_PROOT && !TerminalPaths.isSandboxReady(appContext)) {
-                ShellMode.HOST_SH
+            if (mode == ShellMode.UBUNTU_PROOT && !TerminalPaths.isSandboxReady(appContext)) ShellMode.HOST_SH else mode
+        val requestedWorkDir = workDirOverride ?: activeWorkspaceProvider()
+        val workDirReadable =
+            runCatching {
+                    if (!requestedWorkDir.exists()) requestedWorkDir.mkdirs()
+                    requestedWorkDir.exists() && requestedWorkDir.isDirectory && requestedWorkDir.canRead()
+                }
+                .getOrDefault(false)
+        val workDir =
+            if (workDirReadable) {
+                requestedWorkDir
             } else {
-                mode
+                TerminalStoragePolicy.diagnoseFailure(
+                        outputText = "",
+                        errorText = "Permission denied accessing ${requestedWorkDir.absolutePath}",
+                        workDirPath = requestedWorkDir.absolutePath,
+                        hasFullStorage = hasStorageAccess(),
+                        exitCode = 13,
+                        privateRootPath = appContext.filesDir?.parentFile?.absolutePath,
+                    )
+                    ?.let { _lastFailureDiagnosis.value = it }
+                TerminalPaths.homeDir(appContext).apply { mkdirs() }
             }
-        val workDir = (workDirOverride ?: activeWorkspaceProvider()).also { it.mkdirs() }
         val id = UUID.randomUUID().toString()
-        val index = sessions.size + 1
+        val index = sessionManager.sessionCount() + 1
         val title = customTitle ?: if (resolvedMode == ShellMode.UBUNTU_PROOT) "ubuntu #$index" else "sh #$index"
 
         installer.stageAssets()
-        if (resolvedMode == ShellMode.UBUNTU_PROOT) ensureLinuxToolchainShims()
-        val env = buildSessionEnv(workDir, resolvedMode, startupCommand)
+        if (resolvedMode == ShellMode.UBUNTU_PROOT) shims.ensurePrepared()
+        val env = commandBuilder.buildSessionEnv(workDir, resolvedMode, startupCommand)
         val (shellExe, shellArgs) =
             if (resolvedMode == ShellMode.UBUNTU_PROOT) {
-                val sandboxSh = File(TerminalPaths.binDir(appContext), "sandbox")
-                "/system/bin/sh" to arrayOf("/system/bin/sh", sandboxSh.absolutePath)
+                "/system/bin/sh" to
+                    arrayOf("/system/bin/sh", File(TerminalPaths.binDir(appContext), "sandbox").absolutePath)
+            } else if (!startupCommand.isNullOrBlank()) {
+                "/system/bin/sh" to arrayOf("/system/bin/sh", "-c", "$startupCommand; exec /system/bin/sh -i")
             } else {
-                if (!startupCommand.isNullOrBlank()) {
-                    "/system/bin/sh" to arrayOf("/system/bin/sh", "-c", "$startupCommand; exec /system/bin/sh -i")
-                } else {
-                    "/system/bin/sh" to arrayOf("/system/bin/sh")
-                }
+                "/system/bin/sh" to arrayOf("/system/bin/sh")
             }
 
         val session =
             TerminalSession(shellExe, workDir.absolutePath, shellArgs, env, 10_000, sessionClient).apply {
                 mSessionName = title
             }
-
-        registerSession(id, title, resolvedMode, workDir.absolutePath, session)
+        sessionManager.register(id, title, resolvedMode, workDir.absolutePath, session)
         return session
     }
 
-    /** Launches an interactive PTY tab in the chosen shell mode running [command] immediately and visibly. */
     fun runInInteractiveTab(
         command: String,
         title: String = command.trim().take(24),
@@ -430,7 +483,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val targetMode =
             if (preferUbuntu && TerminalPaths.isSandboxReady(appContext)) ShellMode.UBUNTU_PROOT
             else _preferredMode.value
-        val activeTab = _activeTabId.value?.let { id -> _tabs.value.firstOrNull { it.id == id } }
+        val activeTab = tabs.value.firstOrNull { it.id == activeTabId.value }
         if (activeTab != null && !activeTab.isRunning) {
             closeTab(activeTab.id)
         }
@@ -444,9 +497,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                         "ag_done_${UUID.randomUUID().toString().take(8)}.rc",
                     )
                     .also { runCatching { it.delete() } }
-            } else {
-                null
-            }
+            } else null
         val startupCmd =
             if (sentinelFile != null) {
                 val p = sentinelFile.absolutePath.replace("'", "'\"'\"'")
@@ -458,7 +509,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             createTab(mode = targetMode, customTitle = title, workDirOverride = workDir, startupCommand = startupCmd)
         if (sentinelFile != null && onCommandCompleted != null) {
             scope.launch {
-                val maxPolls = 1800 * 4 // 30 minutes max watcher
+                val maxPolls = 1800 * 4
                 var exitCode: Int? = null
                 for (i in 0 until maxPolls) {
                     if (sentinelFile.isFile) {
@@ -475,7 +526,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                     delay(250)
                 }
                 runCatching { sentinelFile.delete() }
-                _installedToolchains.value = scanInstalledToolchains()
+                _installedToolchains.value = shims.scanInstalledToolchains()
                 val resolvedCode = exitCode ?: -1
                 withContext(Dispatchers.Main) { onCommandCompleted(resolvedCode) }
             }
@@ -484,21 +535,16 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     fun restartTab(tabId: String) {
-        val tab = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        val tab = tabs.value.firstOrNull { it.id == tabId } ?: return
         val dir = File(tab.workDir)
         closeTab(tabId)
         createTab(mode = tab.mode, customTitle = tab.title, workDirOverride = dir)
     }
 
-    fun renameTab(tabId: String, newTitle: String) {
-        val clean = newTitle.trim().take(32)
-        if (clean.isEmpty()) return
-        sessions[tabId]?.mSessionName = clean
-        _tabs.value = _tabs.value.map { if (it.id == tabId) it.copy(title = clean) else it }
-    }
+    fun renameTab(tabId: String, newTitle: String) = sessionManager.renameTab(tabId, newTitle)
 
     fun sendInterruptToActiveTab() {
-        val active = _activeTabId.value?.let { sessions[it] } ?: return
+        val active = sessionManager.getActiveSession() ?: return
         if (active.isRunning) {
             active.sendSignal(OsConstants.SIGINT)
             active.write(byteArrayOf(3), 0, 1)
@@ -506,26 +552,23 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     fun clearActiveSessionScreen() {
-        val active = _activeTabId.value?.let { sessions[it] } ?: return
-        active.write(byteArrayOf(12), 0, 1) // Ctrl+L
+        sessionManager.getActiveSession()?.write(byteArrayOf(12), 0, 1)
     }
 
     fun scrollActiveToBottom() {
-        attachedTerminalView?.get()?.scrollToBottom()
+        sessionManager.getAttachedView()?.scrollToBottom()
     }
 
     fun copyActiveSelectionOrVisible(): Boolean {
-        val view = attachedTerminalView?.get()
-        val selected = view?.selectedText?.takeIf { it.isNotEmpty() }
+        val selected = sessionManager.getAttachedView()?.selectedText?.takeIf { it.isNotEmpty() }
         val text = selected ?: getRecentTranscript(lines = 120)
-        if (text.isBlank()) return false
-        return copyText(text)
+        return if (text.isBlank()) false else copyText(text)
     }
 
     fun copyText(text: String): Boolean {
         if (text.isBlank()) return false
         val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Antigravity Terminal", text))
+        cm.setPrimaryClip(ClipData.newPlainText("Botix Terminal", text))
         return true
     }
 
@@ -533,20 +576,15 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(appContext)?.toString().orEmpty()
         if (clip.isBlank()) return false
-        val view = attachedTerminalView?.get()
-        if (view?.mEmulator != null) {
-            view.mEmulator.paste(clip)
-        } else {
-            writeToActiveSession(clip)
-        }
+        val view = sessionManager.getAttachedView()
+        if (view?.mEmulator != null) view.mEmulator.paste(clip) else writeToActiveSession(clip)
         return true
     }
 
     fun searchTranscript(query: String): List<TranscriptSearchMatch> {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return emptyList()
-        val active = _activeTabId.value?.let { sessions[it] } ?: return emptyList()
-        val emu = active.emulator ?: return emptyList()
+        val emu = sessionManager.getActiveSession()?.emulator ?: return emptyList()
         val screen = emu.screen
         val top = -screen.activeTranscriptRows
         val bottom = emu.mRows - 1
@@ -563,13 +601,11 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     fun jumpToTranscriptRow(externalRow: Int) {
-        attachedTerminalView?.get()?.scrollToTranscriptLine(externalRow)
+        sessionManager.getAttachedView()?.scrollToTranscriptLine(externalRow)
     }
 
     fun installUbuntuSandbox(onSetupCompleted: ((Boolean) -> Unit)? = null) {
-        if (onSetupCompleted != null) {
-            pendingSandboxInstallCallback = onSetupCompleted
-        }
+        if (onSetupCompleted != null) pendingSandboxInstallCallback = onSetupCompleted
         if (
             _sandboxStatus.value == SandboxStatus.DOWNLOADING_HELPERS ||
                 _sandboxStatus.value == SandboxStatus.EXTRACTING_ROOTFS
@@ -588,7 +624,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                         val workDir = activeWorkspaceProvider().also { it.mkdirs() }
                         val setupSh = File(TerminalPaths.binDir(appContext), "setup")
                         val sandboxSh = File(TerminalPaths.binDir(appContext), "sandbox")
-                        val env = buildSessionEnv(workDir, ShellMode.UBUNTU_PROOT)
+                        val env = commandBuilder.buildSessionEnv(workDir, ShellMode.UBUNTU_PROOT)
                         val session =
                             TerminalSession(
                                     "/system/bin/sh",
@@ -600,23 +636,66 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                                 )
                                 .apply { mSessionName = SETUP_SESSION_NAME }
                         val id = UUID.randomUUID().toString()
-                        registerSession(id, "ubuntu-setup", ShellMode.UBUNTU_PROOT, workDir.absolutePath, session)
+                        sessionManager.register(
+                            id,
+                            "ubuntu-setup",
+                            ShellMode.UBUNTU_PROOT,
+                            workDir.absolutePath,
+                            session,
+                        )
+                        watchSetupCompletion(session, id)
                     }
                 }
                 .onFailure { err ->
                     _sandboxStatus.value = SandboxStatus.FAILED
                     _sandboxStatusMessage.value = err.message ?: "Download failed"
+                    dispatchPendingSetupCallback(false)
                 }
         }
+    }
+
+    private fun watchSetupCompletion(setupSession: TerminalSession, tabId: String) {
+        scope.launch {
+            for (tick in 0 until 1000) {
+                if (_sandboxStatus.value != SandboxStatus.EXTRACTING_ROOTFS) return@launch
+                if (TerminalPaths.isSandboxReady(appContext)) {
+                    withContext(Dispatchers.Main) { finalizeSandboxReady(tabId) }
+                    return@launch
+                }
+                if (!setupSession.isRunning && tick > 5) return@launch
+                delay(300L)
+            }
+        }
+    }
+
+    private fun finalizeSandboxReady(tabId: String? = null) {
+        warmWorkers.invalidate()
+        shims.invalidate()
+        shims.ensurePrepared()
+        scope.launch { dnsSync.syncNow() }
+        _sandboxStatus.value = SandboxStatus.READY
+        _sandboxStatusMessage.value = "Ubuntu Linux ready (${computeProotLabel()})"
+        _preferredMode.value = ShellMode.UBUNTU_PROOT
+        _backendSummary.value = computeBackendSummary()
+        _installedToolchains.value = shims.scanInstalledToolchains()
+        if (tabId != null) sessionManager.markSessionSetupReady(tabId)
+        dispatchPendingSetupCallback(true)
+    }
+
+    private fun dispatchPendingSetupCallback(ready: Boolean) {
+        val cb = pendingSandboxInstallCallback ?: return
+        pendingSandboxInstallCallback = null
+        scope.launch(Dispatchers.Main) { cb(ready) }
     }
 
     fun resetAndReinstallSandbox() {
         scope.launch {
             _sandboxStatus.value = SandboxStatus.NOT_INSTALLED
             _sandboxStatusMessage.value = "Cleaning previous Linux sandbox..."
-            warmWorker.invalidate()
+            warmWorkers.invalidate()
+            shims.invalidate()
             withContext(Dispatchers.Main) {
-                _tabs.value.filter { it.mode == ShellMode.UBUNTU_PROOT }.forEach { closeTab(it.id) }
+                tabs.value.filter { it.mode == ShellMode.UBUNTU_PROOT }.forEach { closeTab(it.id) }
             }
             installer.resetSandbox()
             _preferredMode.value = ShellMode.HOST_SH
@@ -625,26 +704,11 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     fun selectTab(tabId: String) {
-        val session = sessions[tabId] ?: return
-        _activeTabId.value = tabId
-        attachedTerminalView?.get()?.let { view ->
-            view.attachSession(session)
-            view.onScreenUpdated()
-        }
+        sessionManager.selectTab(tabId)
     }
 
     fun closeTab(tabId: String) {
-        val removed = sessions.remove(tabId)
-        removed?.finishIfRunning()
-        serviceBinder?.getService()?.untrackSession(tabId)
-        _tabs.value = _tabs.value.filterNot { it.id == tabId }
-        if (_activeTabId.value == tabId) {
-            val nextId = _tabs.value.lastOrNull()?.id
-            _activeTabId.value = nextId
-            if (nextId != null) {
-                selectTab(nextId)
-            }
-        }
+        sessionManager.closeTab(tabId)
     }
 
     fun setPreferredMode(mode: ShellMode) {
@@ -671,32 +735,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     }
 
     fun refreshInstalledToolchains() {
-        _installedToolchains.value = scanInstalledToolchains()
-    }
-
-    private fun scanInstalledToolchains(): Set<LinuxToolchainPreset> {
-        if (!TerminalPaths.isSandboxReady(appContext)) return emptySet()
-        val sb = TerminalPaths.sandboxDir(appContext)
-        return buildSet {
-            if (
-                File(sb, "usr/bin/git").exists() &&
-                    (File(sb, "usr/bin/python3").exists() || File(sb, "usr/bin/gcc").exists())
-            ) {
-                add(LinuxToolchainPreset.CORE_DEV)
-            }
-            if (File(sb, "usr/bin/vulkaninfo").exists() && File(sb, "usr/bin/clinfo").exists()) {
-                add(LinuxToolchainPreset.GPU_COMPUTE)
-            }
-            if (
-                File(sb, "usr/bin/pip3").exists() &&
-                    (File(sb, "usr/bin/pytest").exists() || File(sb, "usr/lib/python3/dist-packages/numpy").exists())
-            ) {
-                add(LinuxToolchainPreset.PYTHON_LIBRARIES)
-            }
-            if (File(sb, "usr/bin/go").exists() && File(sb, "usr/bin/rustc").exists()) {
-                add(LinuxToolchainPreset.GO_RUST)
-            }
-        }
+        scope.launch { _installedToolchains.value = shims.scanInstalledToolchains() }
     }
 
     fun installLinuxDevTools(
@@ -710,7 +749,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
             return
         }
         _preferredMode.value = ShellMode.UBUNTU_PROOT
-        ensureLinuxToolchainShims()
+        shims.ensurePrepared()
         val tabTitle =
             when (preset) {
                 LinuxToolchainPreset.CORE_DEV -> "dev-tools"
@@ -735,7 +774,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         withContext(Dispatchers.IO) {
             val id = UUID.randomUUID().toString().take(8)
             val resolvedDir = workDir.also { it.mkdirs() }
-            val pb = buildCommandProcessBuilder(resolvedDir, command, preferUbuntu = preferUbuntu)
+            val pb = commandBuilder.buildCommandProcessBuilder(resolvedDir, command, preferUbuntu = preferUbuntu)
             pb.redirectErrorStream(true)
             val proc = pb.start()
             backgroundProcesses[id] = proc
@@ -748,7 +787,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                     workDir = resolvedDir.absolutePath,
                     isAlive = true,
                 )
-            _backgroundServers.value = _backgroundServers.value + initialInfo
+            _backgroundServers.update { current -> current + initialInfo }
 
             scope.launch {
                 val lines = ArrayDeque<String>()
@@ -764,8 +803,8 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                             val urls = TerminalTelemetry.detectLocalhostUrls(clean)
                             if (urls.isNotEmpty()) recordUrlsFromText(clean)
                             val snapshot = synchronized(lines) { lines.joinToString("\n") }
-                            _backgroundServers.value =
-                                _backgroundServers.value.map { s ->
+                            _backgroundServers.update { servers ->
+                                servers.map { s ->
                                     if (s.id == id) {
                                         s.copy(
                                             logTail = snapshot,
@@ -774,11 +813,13 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                                         )
                                     } else s
                                 }
+                            }
                         }
                     }
                 }
-                _backgroundServers.value =
-                    _backgroundServers.value.map { s -> if (s.id == id) s.copy(isAlive = false) else s }
+                _backgroundServers.update { servers ->
+                    servers.map { s -> if (s.id == id) s.copy(isAlive = false) else s }
+                }
                 backgroundProcesses.remove(id)
             }
 
@@ -788,26 +829,19 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
 
     fun stopBackgroundServer(id: String) {
         backgroundProcesses.remove(id)?.destroyForcibly()
-        _backgroundServers.value = _backgroundServers.value.map { s -> if (s.id == id) s.copy(isAlive = false) else s }
+        _backgroundServers.update { servers -> servers.map { s -> if (s.id == id) s.copy(isAlive = false) else s } }
     }
 
     fun getRecentTranscript(lines: Int? = null): String {
         val interactive =
             runCatching {
-                    val emu = sessions[_activeTabId.value]?.emulator
-                    if (emu != null) {
-                        synchronized(emu) { emu.screen.getTranscriptTextWithoutJoinedLines() }
-                    } else {
-                        ""
-                    }
+                    val emu = sessionManager.getActiveSession()?.emulator
+                    if (emu != null) synchronized(emu) { emu.screen.getTranscriptTextWithoutJoinedLines() } else ""
                 }
                 .getOrDefault("")
-
         val combined = buildString {
             synchronized(transcriptLock) {
-                if (transcriptBuffer.isNotEmpty()) {
-                    appendLine(transcriptBuffer.joinToString("\n"))
-                }
+                if (transcriptBuffer.isNotEmpty()) appendLine(transcriptBuffer.joinToString("\n"))
             }
             if (interactive.isNotBlank()) {
                 if (isNotEmpty()) appendLine("--- interactive pty ---")
@@ -816,11 +850,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
         val clean = TerminalTelemetry.stripAnsi(combined).trim()
         if (clean.isEmpty()) return ""
-        return if (lines != null && lines > 0) {
-            clean.lines().takeLast(lines).joinToString("\n")
-        } else {
-            clean
-        }
+        return if (lines != null && lines > 0) clean.lines().takeLast(lines).joinToString("\n") else clean
     }
 
     override suspend fun execute(command: String, workDir: File, timeoutSeconds: Long): ShellResult =
@@ -834,10 +864,47 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         onOutputLine: (suspend (String) -> Unit)? = null,
     ): ShellResult =
         withContext(Dispatchers.IO) {
-            val resolvedWorkDir = workDir.also { if (!it.exists()) it.mkdirs() }
+            val dirAccessible =
+                runCatching {
+                        if (!workDir.exists()) workDir.mkdirs()
+                        workDir.exists() && workDir.isDirectory && workDir.canRead()
+                    }
+                    .getOrDefault(false)
+            if (!dirAccessible) {
+                val diag =
+                    TerminalStoragePolicy.diagnoseFailure(
+                        outputText = "",
+                        errorText = "Permission denied accessing ${workDir.absolutePath}",
+                        workDirPath = workDir.absolutePath,
+                        hasFullStorage = hasStorageAccess(),
+                        exitCode = 13,
+                        privateRootPath = appContext.filesDir?.parentFile?.absolutePath,
+                    )
+                if (diag != null) _lastFailureDiagnosis.value = diag
+                val errMsg =
+                    diag?.let { "${it.title}: ${it.detail} ${it.actionHint}" }
+                        ?: "Working directory is not readable: ${workDir.absolutePath}"
+                appendTranscript("$ $command")
+                appendTranscript(errMsg)
+                recordShellDiagnostic(
+                    ShellDiagnosticEntry(
+                        id = UUID.randomUUID().toString().take(8),
+                        timestampMs = System.currentTimeMillis(),
+                        runtimePath = "storage-preflight",
+                        workDir = workDir.absolutePath,
+                        command = command,
+                        exitCode = 13,
+                        timedOut = false,
+                        durationMs = 0L,
+                        errorSummary = errMsg.take(360),
+                        outputPreview = "",
+                    )
+                )
+                return@withContext ShellResult(output = "", error = errMsg, exitCode = 13, timedOut = false)
+            }
+
             appendTranscript("$ $command")
             val start = SystemClock.elapsedRealtime()
-
             val wantsUbuntu = preferUbuntu ?: true
             val canUseWarmWorker =
                 wantsUbuntu &&
@@ -847,9 +914,9 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
 
             if (canUseWarmWorker) {
                 val warmResult = coroutineScope {
-                    warmWorker.tryExecute(
+                    warmWorkers.tryExecute(
                         command = command,
-                        workDir = resolvedWorkDir,
+                        workDir = workDir,
                         timeoutSeconds = timeoutSeconds,
                         seccompFast = installer.isProotRsSeccompSupported(),
                         gpuEnabled = installer.isProotRsSeccompSupported() && installer.isAdrenoGpuSupported(),
@@ -859,58 +926,47 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                     )
                 }
                 if (warmResult != null) {
-                    if (warmResult.output.isNotEmpty()) appendTranscript(warmResult.output)
-                    if (warmResult.error.isNotEmpty()) appendTranscript(warmResult.error)
-                    recordUrlsFromText("${warmResult.output}\n${warmResult.error}")
-                    val elapsed = SystemClock.elapsedRealtime() - start
-                    if (warmResult.timedOut) appendTranscript("[timed out after ${elapsed}ms]")
-                    recordShellDiagnostic(
-                        ShellDiagnosticEntry(
-                            id = UUID.randomUUID().toString().take(8),
-                            timestampMs = System.currentTimeMillis(),
-                            runtimePath = "warm-proot-rs",
-                            workDir = resolvedWorkDir.absolutePath,
-                            command = command,
-                            exitCode = warmResult.exitCode,
-                            timedOut = warmResult.timedOut,
-                            durationMs = elapsed,
-                            errorSummary = warmResult.error.lines().take(4).joinToString(" | ").take(320),
-                            outputPreview = warmResult.output.lines().take(3).joinToString(" | ").take(240),
-                        )
+                    return@withContext finalizeShellResult(
+                        command = command,
+                        workDir = workDir,
+                        runtimeTag = "warm-proot-rs",
+                        result = warmResult,
+                        elapsedMs = SystemClock.elapsedRealtime() - start,
+                        warmFallbackNote = null,
                     )
-                    return@withContext warmResult
                 }
             }
 
-            val pb = buildCommandProcessBuilder(resolvedWorkDir, command, preferUbuntu = preferUbuntu)
+            val pb = commandBuilder.buildCommandProcessBuilder(workDir, command, preferUbuntu = preferUbuntu)
             val runtimeTag =
                 when {
-                    (preferUbuntu ?: true) && TerminalPaths.isSandboxReady(appContext) ->
+                    wantsUbuntu && TerminalPaths.isSandboxReady(appContext) ->
                         if (TerminalPaths.hasNativeProotRs(appContext)) "oneshot-proot-rs" else "c-proot"
                     else -> "host-sh"
                 }
             val process = pb.start()
-            // Close child stdin immediately for non-interactive commands so tools waiting on stdin do not hang
             runCatching { process.outputStream.close() }
-            val stdoutSb = StringBuilder()
-            val stderrSb = StringBuilder()
+
+            val captureFile = File(captureDir(), "cmd_${UUID.randomUUID().toString().take(8)}.log")
             val liveQueue = if (onOutputLine != null) ConcurrentLinkedQueue<String>() else null
+            var outBuffer: HeadTailOutputBuffer? = null
+            var errBuffer: HeadTailOutputBuffer? = null
 
             val outThread = Thread {
-                process.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        stdoutSb.appendLine(line)
-                        liveQueue?.add(TerminalTelemetry.stripAnsi(line))
-                    }
-                }
+                outBuffer =
+                    HeadTailOutputBuffer.drainStreamBounded(
+                        stream = process.inputStream,
+                        captureFile = captureFile,
+                        onCleanLineBatch = if (liveQueue != null) { line -> liveQueue.add(line) } else null,
+                    )
             }
             val errThread = Thread {
-                process.errorStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        stderrSb.appendLine(line)
-                        liveQueue?.add(TerminalTelemetry.stripAnsi(line))
-                    }
-                }
+                errBuffer =
+                    HeadTailOutputBuffer.drainStreamBounded(
+                        stream = process.errorStream,
+                        captureFile = null,
+                        onCleanLineBatch = if (liveQueue != null) { line -> liveQueue.add(line) } else null,
+                    )
             }
             outThread.start()
             errThread.start()
@@ -921,14 +977,7 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                         launch {
                             while (isActive) {
                                 delay(220)
-                                val batch = mutableListOf<String>()
-                                while (true) {
-                                    val next = liveQueue.poll() ?: break
-                                    batch.add(next)
-                                }
-                                if (batch.isNotEmpty()) {
-                                    onOutputLine(batch.joinToString("\n"))
-                                }
+                                drainQueue(liveQueue)?.let { onOutputLine(it) }
                             }
                         }
                     } else null
@@ -939,54 +988,105 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                 errThread.join(1500)
                 pumpJob?.cancel()
                 if (onOutputLine != null && liveQueue != null) {
-                    val tail = mutableListOf<String>()
-                    while (true) {
-                        val next = liveQueue.poll() ?: break
-                        tail.add(next)
-                    }
-                    if (tail.isNotEmpty()) {
-                        onOutputLine(tail.joinToString("\n"))
-                    }
+                    drainQueue(liveQueue)?.let { onOutputLine(it) }
                 }
                 done
             }
 
-            val outText = TerminalTelemetry.stripAnsi(stdoutSb.toString()).trimEnd()
-            val errText = TerminalTelemetry.stripAnsi(stderrSb.toString()).trimEnd()
-            if (outText.isNotEmpty()) appendTranscript(outText)
-            if (errText.isNotEmpty()) appendTranscript(errText)
-            recordUrlsFromText("$outText\n$errText")
-
             val elapsed = SystemClock.elapsedRealtime() - start
             val exitCode = if (finished) process.exitValue() else -1
-            if (!finished) appendTranscript("[timed out after ${elapsed}ms]")
-            val bootNote = warmWorker.lastBootError?.takeIf { canUseWarmWorker }
-            val diagErr =
-                buildString {
-                        if (errText.isNotBlank()) append(errText.lines().take(4).joinToString(" | "))
-                        if (!bootNote.isNullOrBlank()) {
-                            if (isNotEmpty()) append(" | ")
-                            append("warm-fallback: ").append(bootNote)
-                        }
-                    }
-                    .take(360)
-            recordShellDiagnostic(
-                ShellDiagnosticEntry(
-                    id = UUID.randomUUID().toString().take(8),
-                    timestampMs = System.currentTimeMillis(),
-                    runtimePath = runtimeTag,
-                    workDir = resolvedWorkDir.absolutePath,
-                    command = command,
-                    exitCode = exitCode,
-                    timedOut = !finished,
-                    durationMs = elapsed,
-                    errorSummary = diagErr,
-                    outputPreview = outText.lines().take(3).joinToString(" | ").take(240),
-                )
-            )
+            val finalOut = outBuffer ?: HeadTailOutputBuffer()
+            val finalErr = errBuffer ?: HeadTailOutputBuffer()
+            val spilled = finalOut.omittedBytes > 0L
+            if (!spilled) runCatching { captureFile.delete() }
+            val outText = finalOut.toFormattedText(savedCapturePath = if (spilled) captureFile.absolutePath else null)
+            val errText = finalErr.toFormattedText()
 
-            ShellResult(output = outText, error = errText, exitCode = exitCode, timedOut = !finished)
+            finalizeShellResult(
+                command = command,
+                workDir = workDir,
+                runtimeTag = runtimeTag,
+                result = ShellResult(output = outText, error = errText, exitCode = exitCode, timedOut = !finished),
+                elapsedMs = elapsed,
+                warmFallbackNote = warmWorkers.lastBootError?.takeIf { canUseWarmWorker },
+            )
         }
+
+    private fun finalizeShellResult(
+        command: String,
+        workDir: File,
+        runtimeTag: String,
+        result: ShellResult,
+        elapsedMs: Long,
+        warmFallbackNote: String?,
+    ): ShellResult {
+        if (result.output.isNotEmpty()) appendTranscript(result.output)
+        if (result.error.isNotEmpty()) appendTranscript(result.error)
+        recordUrlsFromText("${result.output}\n${result.error}")
+        if (result.timedOut) appendTranscript("[timed out after ${elapsedMs}ms]")
+
+        val promptHint =
+            if (
+                result.timedOut &&
+                    Osc633StreamParser.classifyPromptWait("${result.output}\n${result.error}") ==
+                        PromptWaitConfidence.STRONG
+            ) {
+                "Command appears stalled waiting for interactive TTY input."
+            } else null
+
+        val diag =
+            if (result.exitCode != 0 || result.timedOut) {
+                TerminalStoragePolicy.diagnoseFailure(
+                    outputText = result.output,
+                    errorText = result.error,
+                    workDirPath = workDir.absolutePath,
+                    hasFullStorage = hasStorageAccess(),
+                    exitCode = result.exitCode,
+                    timedOut = result.timedOut,
+                    privateRootPath = appContext.filesDir?.parentFile?.absolutePath,
+                )
+            } else null
+        if (diag != null) {
+            _lastFailureDiagnosis.value = diag
+        } else if (result.exitCode == 0 && !result.timedOut) {
+            _lastFailureDiagnosis.value = null
+        }
+
+        val errSummary =
+            listOfNotNull(
+                    diag?.let { "${it.title} (${it.actionHint})" },
+                    promptHint,
+                    result.error.lines().take(4).joinToString(" | ").takeIf { it.isNotBlank() },
+                    warmFallbackNote?.let { "warm-fallback: $it" },
+                )
+                .joinToString(" | ")
+                .take(360)
+
+        recordShellDiagnostic(
+            ShellDiagnosticEntry(
+                id = UUID.randomUUID().toString().take(8),
+                timestampMs = System.currentTimeMillis(),
+                runtimePath = runtimeTag,
+                workDir = workDir.absolutePath,
+                command = command,
+                exitCode = result.exitCode,
+                timedOut = result.timedOut,
+                durationMs = elapsedMs,
+                errorSummary = errSummary,
+                outputPreview = result.output.lines().take(3).joinToString(" | ").take(240),
+            )
+        )
+        return result
+    }
+
+    private fun drainQueue(queue: ConcurrentLinkedQueue<String>): String? {
+        val batch = mutableListOf<String>()
+        while (true) {
+            val next = queue.poll() ?: break
+            batch.add(next)
+        }
+        return if (batch.isNotEmpty()) batch.joinToString("\n") else null
+    }
 
     fun applyThemeToView(view: TerminalView, isDark: Boolean) {
         val props = Properties()
@@ -1021,12 +1121,10 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         val ptyKind = if (JNI.isUsingRustBackend()) "rustix PTY" else "NDK PTY"
         val hasProotRs = TerminalPaths.hasNativeProotRs(appContext)
         val prootKind =
-            if (!hasProotRs) {
-                "c-proot"
-            } else if (allowBlockingProbe) {
-                computeProotLabel()
-            } else {
-                "proot-rs"
+            when {
+                !hasProotRs -> "c-proot"
+                allowBlockingProbe -> computeProotLabel()
+                else -> "proot-rs"
             }
         val gpuTag =
             if (
@@ -1036,18 +1134,42 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
                     installer.isAdrenoGpuSupported()
             ) {
                 " · Adreno GPU"
-            } else {
-                ""
-            }
+            } else ""
         return "$ptyKind · $prootKind · ${cpuCount}c$gpuTag"
     }
 
     private fun computeProotLabel(): String =
         if (TerminalPaths.hasNativeProotRs(appContext)) {
             if (installer.isProotRsSeccompSupported()) "proot-rs (seccomp)" else "proot-rs"
-        } else {
-            "c-proot"
+        } else "c-proot"
+
+    fun clearFailureDiagnosis() {
+        _lastFailureDiagnosis.value = null
+    }
+
+    fun refreshStoragePermissionsState() {
+        val current = hasStorageAccess()
+        _storageAccessGranted.value = current
+        val prev = lastObservedStorageAccess
+        if (current != prev) {
+            lastObservedStorageAccess = current
+            warmWorkers.invalidate()
+            if (current && _lastFailureDiagnosis.value?.kind == TerminalDiagnosticKind.STORAGE_PERMISSION_DENIED) {
+                _lastFailureDiagnosis.value = null
+            }
         }
+    }
+
+    fun syncGuestDns(explicitLinkProperties: LinkProperties? = null) = dnsSync.syncNow(explicitLinkProperties)
+
+    fun shutdown() {
+        dnsSync.unregister()
+        warmWorkers.shutdown()
+        sessionManager.shutdownAll()
+        backgroundProcesses.values.forEach { runCatching { it.destroyForcibly() } }
+        backgroundProcesses.clear()
+        scope.cancel()
+    }
 
     private fun hasStorageAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1060,517 +1182,17 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
         }
     }
 
-    private fun buildCommandProcessBuilder(
-        workDir: File,
-        command: String,
-        preferUbuntu: Boolean? = null,
-    ): ProcessBuilder {
-        // Default agent and runner execution to full Ubuntu PRoot Linux whenever installed,
-        // even if an interactive tab happens to view Host sh; explicit preferUbuntu = false forces host sh.
-        val wantsUbuntu = preferUbuntu ?: true
-        val useProot = wantsUbuntu && TerminalPaths.isSandboxReady(appContext)
-        return if (useProot) {
-            buildProotProcessBuilder(workDir, command)
-        } else {
-            ProcessBuilder("/system/bin/sh", "-c", command).apply {
-                directory(workDir)
-                val env = environment()
-                env["HOME"] = workDir.absolutePath
-                env["TMPDIR"] = TerminalPaths.tmpDir(appContext).absolutePath
-                env["TERM"] = "xterm-256color"
-                env["LANG"] = "C.UTF-8"
-                env["WORKSPACE"] = workDir.absolutePath
-                env["LOCAL"] = TerminalPaths.localDir(appContext).absolutePath
-            }
-        }
-    }
-
-    private fun registerSession(id: String, title: String, mode: ShellMode, workDir: String, session: TerminalSession) {
-        sessions[id] = session
-        _activeTabId.value = id
-        _tabs.value = _tabs.value + TerminalTabInfo(id = id, title = title, mode = mode, workDir = workDir)
-        serviceBinder?.getService()?.trackSession(id, session)
-        attachedTerminalView?.get()?.let { view ->
-            view.attachSession(session)
-            view.onScreenUpdated()
-        }
-    }
-
-    @Volatile private var linuxShimsPrepared = false
-
-    private fun ensureLinuxToolchainShims() {
-        val sandbox = TerminalPaths.sandboxDir(appContext)
-        if (!TerminalPaths.isSandboxReady(appContext)) return
-        if (linuxShimsPrepared && File(sandbox, "usr/local/bin/pip").exists()) return
-        runCatching {
-            val home = TerminalPaths.homeDir(appContext)
-            listOf(".local/bin", ".npm-global/bin", ".cargo/bin", "go/bin", ".ccache").forEach { sub ->
-                File(home, sub).mkdirs()
-            }
-            listOf("dev/dri", "dev/dma_heap", "sys/dev/char").forEach { sub -> File(sandbox, sub).mkdirs() }
-            val aptConfD = File(sandbox, "etc/apt/apt.conf.d").apply { mkdirs() }
-            File(aptConfD, "99proot-sandbox").writeText("APT::Sandbox::User \"root\";\n")
-            File(aptConfD, "99norecommends")
-                .writeText("APT::Install-Recommends \"false\";\nAPT::Install-Suggests \"false\";\n")
-            File(aptConfD, "99fast-android")
-                .writeText(
-                    """
-                    Acquire::Queue-Mode "host";
-                    Acquire::Retries "3";
-                    Acquire::Languages "none";
-                    Acquire::http::Pipeline-Depth "5";
-                    DPkg::Options { "--force-unsafe-io"; "--force-confold"; };
-                    """
-                        .trimIndent() + "\n"
-                )
-            val dpkgCfgD = File(sandbox, "etc/dpkg/dpkg.cfg.d").apply { mkdirs() }
-            File(dpkgCfgD, "01-fast-android")
-                .writeText(
-                    """
-                    force-unsafe-io
-                    path-exclude=/usr/share/doc/*
-                    path-exclude=/usr/share/man/*
-                    path-exclude=/usr/share/groff/*
-                    path-exclude=/usr/share/info/*
-                    path-exclude=/usr/share/lintian/*
-                    path-exclude=/usr/share/linda/*
-                    path-exclude=/usr/share/locale/*
-                    path-include=/usr/share/locale/en*
-                    """
-                        .trimIndent() + "\n"
-                )
-
-            val pipConf = File(sandbox, "etc/pip.conf")
-            if (!pipConf.exists()) {
-                pipConf.parentFile?.mkdirs()
-                pipConf.writeText("[global]\nbreak-system-packages = true\n")
-            }
-
-            val resolvConf = File(sandbox, "etc/resolv.conf")
-            if (!resolvConf.exists() || resolvConf.length() < 8L) {
-                resolvConf.parentFile?.mkdirs()
-                resolvConf.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
-            }
-
-            val sandboxTmp = File(sandbox, "tmp").apply { mkdirs() }
-            runCatching { Os.chmod(sandboxTmp.absolutePath, 1023 /* 01777 */) }
-
-            val usrLocalBin = File(sandbox, "usr/local/bin").apply { mkdirs() }
-            File(usrLocalBin, "sudo").apply {
-                writeText(
-                    """
-                    #!/bin/sh
-                    while [ ${'$'}# -gt 0 ]; do
-                        case "${'$'}1" in
-                            -E|-H|-n|-S|-k|-b|-P|-A|--preserve-env|--non-interactive) shift ;;
-                            -u|-g) shift 2 2>/dev/null || shift ;;
-                            --) shift; break ;;
-                            -*) shift ;;
-                            *) break ;;
-                        esac
-                    done
-                    [ ${'$'}# -gt 0 ] || exit 0
-                    exec "${'$'}@"
-                    """
-                        .trimIndent() + "\n"
-                )
-                setExecutable(true, false)
-            }
-            if (File(sandbox, "usr/bin/python3").exists()) {
-                File(usrLocalBin, "python").apply {
-                    writeText("#!/bin/sh\nexec /usr/bin/python3 \"\$@\"\n")
-                    setExecutable(true, false)
-                }
-            }
-            if (File(sandbox, "usr/bin/pip3").exists()) {
-                File(usrLocalBin, "pip").apply {
-                    writeText(
-                        "#!/bin/sh\nexport PIP_BREAK_SYSTEM_PACKAGES=\"\${PIP_BREAK_SYSTEM_PACKAGES:-1}\"\nexec /usr/bin/pip3 \"\$@\"\n"
-                    )
-                    setExecutable(true, false)
-                }
-            }
-            val l2sWrap =
-                """
-                #!/bin/sh
-                db=/var/lib/dpkg
-                if [ -d "${'$'}db" ]; then
-                    for f in "${'$'}db"/.l2s.*; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
-                    for f in "${'$'}db"/*-old "${'$'}db"/*-new; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
-                    for f in "${'$'}db"/.l2s.*.*; do
-                        [ -f "${'$'}f" ] || continue
-                        b=${'$'}{f##*/}
-                        [ -e "${'$'}db/${'$'}{b%.*}" ] || rm -f "${'$'}f" 2>/dev/null
-                    done
-                fi
-                exec "/usr/bin/${'$'}{0##*/}" "${'$'}@"
-                """
-                    .trimIndent() + "\n"
-            val fastExec =
-                """
-                #!/bin/sh
-                db=/var/lib/dpkg
-                if [ -d "${'$'}db" ]; then
-                    for f in "${'$'}db"/.l2s.*; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
-                    for f in "${'$'}db"/*-old "${'$'}db"/*-new; do [ -L "${'$'}f" ] && [ ! -e "${'$'}f" ] && rm -f "${'$'}f" 2>/dev/null; done
-                    for f in "${'$'}db"/.l2s.*.*; do
-                        [ -f "${'$'}f" ] || continue
-                        b=${'$'}{f##*/}
-                        [ -e "${'$'}db/${'$'}{b%.*}" ] || rm -f "${'$'}f" 2>/dev/null
-                    done
-                fi
-                bin="/usr/bin/${'$'}{0##*/}"
-                if [ -x /usr/bin/eatmydata ] && [ "${'$'}{ANTIGRAVITY_NO_EATMYDATA:-0}" != "1" ]; then
-                    exec /usr/bin/eatmydata "${'$'}bin" "${'$'}@"
-                fi
-                exec "${'$'}bin" "${'$'}@"
-                """
-                    .trimIndent() + "\n"
-            listOf("dpkg", "apt", "apt-get").forEach { toolName ->
-                File(usrLocalBin, toolName).apply {
-                    writeText(fastExec)
-                    setExecutable(true, false)
-                }
-            }
-            linuxShimsPrepared = true
-        }
-    }
-
-    private fun buildProotGuestEnvPairs(
-        workDir: File,
-        localDir: File,
-        seccompFast: Boolean = true,
-        gpuEnabled: Boolean = false,
-    ): List<String> {
-        val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
-        return buildList {
-            addAll(
-                listOf(
-                    "HOME=/home",
-                    "USER=root",
-                    "LANG=C.UTF-8",
-                    "LC_ALL=C.UTF-8",
-                    "TERM=xterm-256color",
-                    "COLORTERM=truecolor",
-                    "DEBIAN_FRONTEND=noninteractive",
-                    "APT_LISTCHANGES_FRONTEND=none",
-                    "MAKEFLAGS=-j$cpuCores",
-                    "CMAKE_BUILD_PARALLEL_LEVEL=$cpuCores",
-                    "CARGO_BUILD_JOBS=$cpuCores",
-                    "GOMAXPROCS=$cpuCores",
-                    "OMP_NUM_THREADS=$cpuCores",
-                    "OPENBLAS_NUM_THREADS=$cpuCores",
-                    "BLIS_NUM_THREADS=$cpuCores",
-                    "MKL_NUM_THREADS=$cpuCores",
-                    "RAYON_NUM_THREADS=$cpuCores",
-                    "TOKIO_WORKER_THREADS=$cpuCores",
-                    "MALLOC_ARENA_MAX=4",
-                    "NINJA_STATUS=[%f/%t] ",
-                    "UV_THREADPOOL_SIZE=${if (seccompFast) cpuCores else 1}",
-                    "CCACHE_DIR=/home/.ccache",
-                    "TMPDIR=/tmp",
-                    "XDG_RUNTIME_DIR=/tmp",
-                    "GIT_TERMINAL_PROMPT=0",
-                    "PAGER=cat",
-                    "GIT_PAGER=cat",
-                    "SYSTEMD_PAGER=cat",
-                    "PIP_BREAK_SYSTEM_PACKAGES=1",
-                    "PIP_PREFER_BINARY=1",
-                    "PIP_ROOT_USER_ACTION=ignore",
-                    "PIP_NO_INPUT=1",
-                    "PIP_DISABLE_PIP_VERSION_CHECK=1",
-                    "NPM_CONFIG_YES=true",
-                    "CI=true",
-                    "SUDO_ASKPASS=/bin/false",
-                    "PYTHONUNBUFFERED=1",
-                    "PYTHONIOENCODING=UTF-8",
-                    "NPM_CONFIG_PREFIX=/home/.npm-global",
-                    "CARGO_HOME=/home/.cargo",
-                    "RUSTUP_HOME=/home/.rustup",
-                    "GOPATH=/home/go",
-                    "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/pkgconfig",
-                    "PATH=/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/home/.local/bin:/home/.npm-global/bin:/home/.cargo/bin:/home/go/bin:/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "LOCAL=${localDir.absolutePath}",
-                    "WORKSPACE=${workDir.absolutePath}",
-                    "WKDIR=${workDir.absolutePath}",
-                )
-            )
-            val sandbox = TerminalPaths.sandboxDir(appContext)
-            if (File(sandbox, "etc/ssl/certs/ca-certificates.crt").exists()) {
-                add("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt")
-                add("REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt")
-                add("CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt")
-            }
-            if (gpuEnabled) {
-                add("ANTIGRAVITY_GPU_ENABLED=true")
-                add("MESA_LOADER_DRIVER_OVERRIDE=zink")
-                add("GALLIUM_DRIVER=zink")
-                add("TU_DEBUG=noconform")
-            }
-        }
-    }
-
-    private fun buildProotRsProcessBuilder(workDir: File, guestCommandArgs: List<String>): ProcessBuilder? {
-        installer.stageAssets()
-        ensureLinuxToolchainShims()
-        val localDir = TerminalPaths.localDir(appContext)
-        val procStubs = TerminalPaths.procStubsDir(appContext)
-        val sandbox = TerminalPaths.sandboxDir(appContext)
-        val home = TerminalPaths.homeDir(appContext)
-        val shmDir = File(sandbox, "tmp").apply { mkdirs() }
-        val privateDir = appContext.filesDir?.parentFile
-        val prootRs = TerminalPaths.prootRsBinary(appContext) ?: return null
-        val prootLoader = TerminalPaths.prootRsLoader(appContext) ?: return null
-        val storageAllowed = hasStorageAccess()
-        val seccompFast = installer.isProotRsSeccompSupported()
-        val gpuChipId = if (seccompFast) installer.detectedGpuChipId() else 0L
-        val gpuEnabled = seccompFast && gpuChipId > 0L && File("/dev/kgsl-3d0").exists()
-        val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = seccompFast, gpuEnabled = gpuEnabled)
-
-        val args = mutableListOf(prootRs.absolutePath, "-r", sandbox.absolutePath)
-        listOf("/system", "/vendor", "/product", "/system_ext", "/odm", "/apex", "/dev", "/proc", "/sys").forEach { mnt
-            ->
-            val f = File(mnt)
-            if (f.exists()) args.add("--bind=${runCatching { f.canonicalPath }.getOrDefault(mnt)}")
-        }
-        if (gpuEnabled) {
-            args.add("--bind=/dev/kgsl-3d0:/dev/dri/renderD128")
-            if (File("/dev/dma_heap").exists()) {
-                args.add("--bind=/dev/dma_heap")
-            }
-        }
-        if (storageAllowed) {
-            if (File("/sdcard").exists()) {
-                args.add("--bind=/sdcard:/android")
-                args.add("--bind=/sdcard:/home/Android")
-            }
-            if (File("/storage").exists()) args.add("--bind=/storage:/storage")
-        }
-        if (privateDir != null && privateDir.exists()) {
-            args.add("--bind=${privateDir.absolutePath}:${privateDir.absolutePath}")
-        }
-        if (File("/proc/self/fd").exists()) {
-            args.add("--bind=/proc/self/fd:/dev/fd")
-        }
-        val workAbs = runCatching { workDir.canonicalPath }.getOrElse { workDir.absolutePath }
-        val privAbs = privateDir?.let { dir -> runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath } }
-        val alreadyBoundViaPrivate = !privAbs.isNullOrEmpty() && (workAbs == privAbs || workAbs.startsWith("$privAbs/"))
-        val alreadyBoundViaStorage =
-            storageAllowed && (workAbs.startsWith("/storage/") || workAbs.startsWith("/sdcard/"))
-
-        if (!alreadyBoundViaPrivate && !alreadyBoundViaStorage) {
-            args.add("--bind=$workAbs:$workAbs")
-        }
-        listOf(
-                "/dev/urandom:/dev/random",
-                "${home.absolutePath}:/home",
-                "${home.absolutePath}:/root",
-                "${shmDir.absolutePath}:/dev/shm",
-                "${TerminalPaths.selinuxEmptyDir(appContext).absolutePath}:/sys/fs/selinux",
-                "${File(procStubs, "cgroup").absolutePath}:/proc/1/cgroup",
-                "${File(procStubs, "loadavg").absolutePath}:/proc/loadavg",
-                "${File(procStubs, "stat").absolutePath}:/proc/stat",
-                "${File(procStubs, "uptime").absolutePath}:/proc/uptime",
-                "${File(procStubs, "version").absolutePath}:/proc/version",
-                "${File(procStubs, "vmstat").absolutePath}:/proc/vmstat",
-                "${File(procStubs, "cap_last_cap").absolutePath}:/proc/sys/kernel/cap_last_cap",
-                "${File(procStubs, "inotify_max_user_watches").absolutePath}:/proc/sys/fs/inotify/max_user_watches",
-                "${File(procStubs, "pci_devices").absolutePath}:/proc/bus/pci/devices",
-                "${File(procStubs, "fips_enabled").absolutePath}:/proc/sys/crypto/fips_enabled",
-            )
-            .forEach { mapping -> args.add("--bind=$mapping") }
-
-        args.addAll(listOf("-w", workDir.absolutePath, "/usr/bin/env", "-i"))
-        args.addAll(guestEnv)
-        args.addAll(guestCommandArgs)
-        return ProcessBuilder(args).apply {
-            directory(workDir)
-            val env = environment()
-            env["PROOT_LOADER"] = prootLoader.absolutePath
-            env["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(appContext).absolutePath
-            if (seccompFast) {
-                env.remove("PROOT_NO_SECCOMP")
-            } else {
-                env["PROOT_NO_SECCOMP"] = "1"
-            }
-            if (gpuEnabled && gpuChipId > 0L) {
-                env["PROOT_GPU_CHIP"] = gpuChipId.toString()
-            } else {
-                env.remove("PROOT_GPU_CHIP")
-            }
-        }
-    }
-
-    private fun buildProotProcessBuilder(workDir: File, command: String): ProcessBuilder {
-        buildProotRsProcessBuilder(workDir, listOf("/bin/bash", "--norc", "-c", command))?.let {
-            return it
-        }
-        installer.stageAssets()
-        ensureLinuxToolchainShims()
-        val localDir = TerminalPaths.localDir(appContext)
-        val sandbox = TerminalPaths.sandboxDir(appContext)
-        val home = TerminalPaths.homeDir(appContext)
-        val l2sDir = File(sandbox, ".l2s").apply { mkdirs() }
-        val shmDir = File(sandbox, "tmp").apply { mkdirs() }
-        val privateDir = appContext.filesDir?.parentFile
-        val storageAllowed = hasStorageAccess()
-
-        // Fallback C PRoot for non-arm64 emulators
-        val guestEnv = buildProotGuestEnvPairs(workDir, localDir, seccompFast = false)
-        val proot = File(TerminalPaths.binDir(appContext), "proot")
-        val linker = if (File("/system/bin/linker64").exists()) "/system/bin/linker64" else "/system/bin/linker"
-        val args =
-            mutableListOf(
-                linker,
-                proot.absolutePath,
-                "--kill-on-exit",
-                "-0",
-                "--link2symlink",
-                "--sysvipc",
-                "-L",
-                "-r",
-                sandbox.absolutePath,
-                "-w",
-                workDir.absolutePath,
-            )
-        listOf("/apex", "/odm", "/product", "/system", "/system_ext", "/vendor", "/dev", "/proc", "/sys").forEach { mnt
-            ->
-            val f = File(mnt)
-            if (f.exists()) {
-                args.add("-b")
-                args.add(runCatching { f.canonicalPath }.getOrDefault(mnt))
-            }
-        }
-        if (storageAllowed) {
-            listOf("/sdcard", "/storage").forEach { mnt ->
-                val f = File(mnt)
-                if (f.exists()) {
-                    args.add("-b")
-                    args.add(mnt)
-                }
-            }
-        }
-        if (privateDir != null && privateDir.exists()) {
-            args.add("-b")
-            args.add(privateDir.absolutePath)
-        }
-        listOf(
-                "${File(localDir, "stat").absolutePath}:/proc/stat",
-                "${File(localDir, "vmstat").absolutePath}:/proc/vmstat",
-                "${File(localDir, "fips_enabled").absolutePath}:/proc/sys/crypto/fips_enabled",
-                "/dev/urandom:/dev/random",
-                "${home.absolutePath}:/home",
-                "${home.absolutePath}:/root",
-                "${shmDir.absolutePath}:/dev/shm",
-                "${workDir.absolutePath}:${workDir.absolutePath}",
-            )
-            .forEach { mapping ->
-                args.add("-b")
-                args.add(mapping)
-            }
-        args.addAll(listOf("/usr/bin/env", "-i"))
-        args.addAll(guestEnv)
-        args.addAll(listOf("/bin/bash", "--norc", "-c", command))
-
-        return ProcessBuilder(args).apply {
-            directory(workDir)
-            val env = environment()
-            env["PROOT_NO_SECCOMP"] = "1"
-            env["PROOT_ASSUME_NEW_SECCOMP"] = "1"
-            env["PROOT_F2FS_WORKAROUND"] = "1"
-            env["PROOT_L2S_DIR"] = l2sDir.absolutePath
-            env["PROOT_TMP_DIR"] = TerminalPaths.tmpDir(appContext).absolutePath
-            env["LD_LIBRARY_PATH"] = TerminalPaths.libDir(appContext).absolutePath
-            env["LOCAL"] = localDir.absolutePath
-            env["EXT_HOME"] = home.absolutePath
-        }
-    }
-
-    private fun buildSessionEnv(workDir: File, mode: ShellMode, startupCommand: String? = null): Array<String> {
-        val localDir = TerminalPaths.localDir(appContext)
-        val binDir = TerminalPaths.binDir(appContext)
-        val libDir = TerminalPaths.libDir(appContext)
-        val tmpDir = TerminalPaths.tmpDir(appContext)
-        val prootRs = TerminalPaths.prootRsBinary(appContext)
-        val prootLoader = TerminalPaths.prootRsLoader(appContext)
-        val home = if (mode == ShellMode.UBUNTU_PROOT) "/home" else workDir.absolutePath
-        val basePath = System.getenv("PATH").orEmpty()
-        return buildList {
-                add("TERM=xterm-256color")
-                add("COLORTERM=truecolor")
-                add("LANG=C.UTF-8")
-                add("TZ=UTC")
-                add("FDROID=false")
-                add("DEBUG=false")
-                add("HOME=$home")
-                add("WKDIR=${workDir.absolutePath}")
-                add("WORKSPACE=${workDir.absolutePath}")
-                add("LOCAL=${localDir.absolutePath}")
-                add("PRIVATE_DIR=${appContext.filesDir?.parentFile?.absolutePath.orEmpty()}")
-                add("EXT_HOME=${TerminalPaths.homeDir(appContext).absolutePath}")
-                add("TMP_DIR=${tmpDir.absolutePath}")
-                add("TMPDIR=${tmpDir.absolutePath}")
-                add("PROOT_TMP_DIR=${tmpDir.absolutePath}")
-                val seccompFast = prootRs != null && prootLoader != null && installer.isProotRsSeccompSupported()
-                val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 16)
-                val gpuChip = if (seccompFast) installer.detectedGpuChipId() else 0L
-                val gpuEnabled = seccompFast && gpuChip > 0L && File("/dev/kgsl-3d0").exists()
-                add("PROOT_RS_SECCOMP=$seccompFast")
-                add("UV_THREADPOOL_SIZE=${if (seccompFast) cpuCores else 1}")
-                add("ANTIGRAVITY_GPU_ENABLED=$gpuEnabled")
-                if (gpuEnabled && gpuChip > 0L) {
-                    add("ANTIGRAVITY_GPU_CHIP=$gpuChip")
-                }
-                if (!seccompFast) {
-                    add("PROOT_NO_SECCOMP=1")
-                    add("PROOT_ASSUME_NEW_SECCOMP=1")
-                    add("PROOT_F2FS_WORKAROUND=1")
-                }
-                add(
-                    "PROOT_L2S_DIR=${File(TerminalPaths.sandboxDir(appContext), ".l2s").apply { mkdirs() }.absolutePath}"
-                )
-                add("LD_LIBRARY_PATH=${libDir.absolutePath}")
-                add(
-                    "LINKER=${if (File("/system/bin/linker64").exists()) "/system/bin/linker64" else "/system/bin/linker"}"
-                )
-                add("SANDBOX=${mode == ShellMode.UBUNTU_PROOT}")
-                add("HAS_STORAGE_ACCESS=${hasStorageAccess()}")
-                if (prootRs != null && prootLoader != null) {
-                    add("PROOT_RS_BIN=${prootRs.absolutePath}")
-                    add("PROOT_LOADER=${prootLoader.absolutePath}")
-                }
-                if (!startupCommand.isNullOrBlank()) {
-                    add("ANTIGRAVITY_CMD=$startupCommand")
-                }
-                add("ROOTFS_URL=${TerminalPaths.rootfsUrl()}")
-                add("ROOTFS_SHA256=${TerminalPaths.rootfsSha256()}")
-                add("ROOTFS_FALLBACK_URL=${TerminalPaths.rootfsFallbackUrl()}")
-                add("ROOTFS_FALLBACK_SHA256=${TerminalPaths.rootfsFallbackSha256()}")
-                add("PATH=$basePath:${binDir.absolutePath}")
-                add("ANDROID_DATA=${System.getenv("ANDROID_DATA").orEmpty()}")
-                add("ANDROID_ROOT=${System.getenv("ANDROID_ROOT").orEmpty()}")
-                add("ANDROID_RUNTIME_ROOT=${System.getenv("ANDROID_RUNTIME_ROOT").orEmpty()}")
-                add("ANDROID_TZDATA_ROOT=${System.getenv("ANDROID_TZDATA_ROOT").orEmpty()}")
-                add("ANDROID_ART_ROOT=${System.getenv("ANDROID_ART_ROOT").orEmpty()}")
-                add("ANDROID_I18N_ROOT=${System.getenv("ANDROID_I18N_ROOT").orEmpty()}")
-                add("PS1=antigravity \\$ ")
-            }
-            .toTypedArray()
-    }
+    private fun captureDir(): File = File(TerminalPaths.localDir(appContext), "captures").apply { mkdirs() }
 
     private fun appendTranscript(chunk: String) {
         val newLines = chunk.lines()
         synchronized(transcriptLock) {
             newLines.forEach { line ->
-                if (transcriptBuffer.size >= maxTranscriptLines) {
-                    transcriptBuffer.removeFirst()
-                }
+                if (transcriptBuffer.size >= maxTranscriptLines) transcriptBuffer.removeFirst()
                 transcriptBuffer.addLast(line)
             }
         }
     }
-
-    @Volatile private var lastInspectMs = 0L
 
     private fun inspectSessionTranscript(session: TerminalSession) {
         val now = SystemClock.elapsedRealtime()
@@ -1588,13 +1210,19 @@ class TerminalRuntime(context: Context, httpClient: OkHttpClient, private val ac
     private fun recordUrlsFromText(text: String) {
         val found = TerminalTelemetry.detectLocalhostUrls(text)
         if (found.isEmpty()) return
-        val merged = (found + _detectedUrls.value).distinct().take(6)
-        if (merged != _detectedUrls.value) {
-            _detectedUrls.value = merged
+        val existing = _detectedUrls.value
+        val newlyFound = found.filterNot { it in existing }
+        val merged = (found + existing).distinct().take(6)
+        if (merged != existing) _detectedUrls.value = merged
+        if (newlyFound.isNotEmpty()) {
+            onBackgroundProcessEvent?.invoke("Local server listening on ${newlyFound.joinToString(", ")}")
         }
     }
 
     companion object {
         private const val SETUP_SESSION_NAME = "__antigravity_setup__"
+        private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+        private val LOG_TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
     }
 }

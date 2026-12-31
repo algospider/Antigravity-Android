@@ -1,5 +1,5 @@
 #!/bin/sh
-# Antigravity Universal Module & Script Runner
+# Botix Universal Module & Script Runner
 # Runs single files or project/module directories inside Ubuntu PRoot / Host shell,
 # installing lightweight runtimes on demand when running inside Ubuntu PRoot.
 
@@ -30,6 +30,9 @@ if [ -d "$target" ]; then
     cd "$target"
     if [ -x "./gradlew" ]; then
         ./gradlew "$@"
+        exit $?
+    elif [ -f "./gradlew" ]; then
+        sh ./gradlew "$@"
         exit $?
     elif [ -f "package.json" ]; then
         command -v npm >/dev/null 2>&1 || apt_install_safe nodejs npm curl
@@ -165,6 +168,10 @@ case "$target" in
     ;;
   *)
     chmod +x "$target" 2>/dev/null || true
-    "$target" "$@"
+    if [ -x "$target" ]; then
+        "$target" "$@"
+    else
+        sh "$target" "$@"
+    fi
     ;;
 esac

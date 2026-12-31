@@ -1,7 +1,15 @@
 package dev.algospider.agent.llm.streaming
 
 import android.content.Context
+import dev.algospider.agent.llm.core.KeyCooldownTracker
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -11,83 +19,98 @@ interface KeyRoulette {
     companion object {
         fun default(): KeyRoulette = DefaultKeyRoulette()
 
-        /** LRU 轮询，持久化存储到 cacheDir/lru_key_roulette.json 通过 providerId 区分同类型的多个 provider 实例，在 next() 调用时传入 */
-        fun lru(context: Context): KeyRoulette = LruKeyRoulette(context)
+        /**
+         * Persistent LRU + cooldown-aware rotation across multiple API keys without blocking caller threads on disk IO.
+         */
+        fun lru(context: Context): KeyRoulette = LruKeyRoulette(context.applicationContext)
     }
 }
 
-private val SPLIT_KEY_REGEX = "[\\s,]+".toRegex() // 空格换行和逗号
+private val SPLIT_KEY_REGEX = "[\\s,]+".toRegex()
 
-private fun splitKey(key: String): List<String> {
-    return key.split(SPLIT_KEY_REGEX).map { it.trim() }.filter { it.isNotBlank() }.distinct()
-}
+private fun splitKey(key: String): List<String> =
+    key.split(SPLIT_KEY_REGEX).map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
 private class DefaultKeyRoulette : KeyRoulette {
     override fun next(keys: String, providerId: String): String {
         val keyList = splitKey(keys)
-        return if (keyList.isNotEmpty()) {
-            keyList.random()
-        } else {
-            keys
-        }
+        if (keyList.isEmpty()) return keys
+        val healthy = keyList.filterNot { KeyCooldownTracker.isCoolingDown(providerId, it) }
+        val pool = healthy.ifEmpty { keyList }
+        return pool.random()
     }
 }
 
 private const val LRU_CACHE_FILE = "lru_key_roulette.json"
-private const val EXPIRE_DURATION_MS = 24 * 60 * 60 * 1000L // 1 天
+private const val EXPIRE_DURATION_MS = 24 * 60 * 60 * 1000L
 
-// 全局文件锁，防止多个 provider 实例并发读写同一文件
-private object LruFileLock
-
-// 文件结构: Map<providerId, Map<apiKey, lastUsedTimestamp>>
 private typealias LruCache = Map<String, Map<String, Long>>
 
 private class LruKeyRoulette(private val context: Context) : KeyRoulette {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val memoryLock = Any()
+    private val memoryCache = ConcurrentHashMap<String, MutableMap<String, Long>>()
+
+    @Volatile private var loaded = false
+    private val flushScheduled = AtomicBoolean(false)
 
     override fun next(keys: String, providerId: String): String {
         val keyList = splitKey(keys)
         if (keyList.isEmpty()) return keys
 
-        synchronized(LruFileLock) {
+        synchronized(memoryLock) {
+            ensureLoadedLocked()
             val now = System.currentTimeMillis()
-            val allCache = loadCache().toMutableMap()
-
-            // 取本 provider 的记录，过滤掉已过期条目和不在当前 key 列表中的条目
             val providerCache =
-                (allCache[providerId] ?: emptyMap())
+                (memoryCache[providerId] ?: mutableMapOf())
                     .filter { (k, lastUsed) -> k in keyList && now - lastUsed < EXPIRE_DURATION_MS }
                     .toMutableMap()
 
-            // 优先选从未使用的 key，否则选最久未使用的
-            val selected = keyList.firstOrNull { it !in providerCache } ?: providerCache.minByOrNull { it.value }?.key
-            if (selected == null) return ""
+            val healthy = keyList.filterNot { KeyCooldownTracker.isCoolingDown(providerId, it, now) }
+            val candidates = healthy.ifEmpty { keyList }
+            val selected =
+                candidates.firstOrNull { it !in providerCache }
+                    ?: candidates.minByOrNull { providerCache[it] ?: 0L }
+                    ?: return ""
 
             providerCache[selected] = now
-            allCache[providerId] = providerCache
+            memoryCache[providerId] = providerCache
 
-            // 清理整个 provider 条目均已过期的记录
-            allCache.entries.removeIf { (id, cache) ->
+            memoryCache.entries.removeIf { (id, cache) ->
                 id != providerId && cache.values.all { now - it >= EXPIRE_DURATION_MS }
             }
-
-            saveCache(allCache)
+            schedulePersistLocked()
             return selected
         }
     }
 
-    private fun loadCache(): LruCache {
-        return try {
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        loaded = true
+        runCatching {
             val file = File(context.cacheDir, LRU_CACHE_FILE)
-            if (!file.exists()) return emptyMap()
-            Json.decodeFromString(file.readText())
-        } catch (_: Exception) {
-            emptyMap()
+            if (file.exists()) {
+                val decoded = Json.decodeFromString<LruCache>(file.readText())
+                decoded.forEach { (id, map) -> memoryCache[id] = map.toMutableMap() }
+            }
         }
     }
 
-    private fun saveCache(cache: LruCache) {
-        try {
-            File(context.cacheDir, LRU_CACHE_FILE).writeText(Json.encodeToString(cache))
-        } catch (_: Exception) {}
+    private fun schedulePersistLocked() {
+        if (!flushScheduled.compareAndSet(false, true)) return
+        ioScope.launch {
+            delay(250L)
+            flushScheduled.set(false)
+            val snapshot: LruCache = synchronized(memoryLock) { memoryCache.mapValues { (_, v) -> v.toMap() } }
+            runCatching {
+                val target = File(context.cacheDir, LRU_CACHE_FILE)
+                val tmp = File(context.cacheDir, "$LRU_CACHE_FILE.tmp")
+                tmp.writeText(Json.encodeToString(snapshot))
+                if (!tmp.renameTo(target)) {
+                    target.writeText(tmp.readText())
+                    tmp.delete()
+                }
+            }
+        }
     }
 }

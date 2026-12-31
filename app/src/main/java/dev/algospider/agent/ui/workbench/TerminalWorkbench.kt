@@ -35,7 +35,6 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.OpenInBrowser
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Search
@@ -67,7 +66,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
@@ -82,11 +80,16 @@ import dev.algospider.agent.terminal.pty.TerminalSession
 import dev.algospider.agent.terminal.runtime.LinuxToolchainPreset
 import dev.algospider.agent.terminal.runtime.SandboxStatus
 import dev.algospider.agent.terminal.runtime.ShellMode
+import dev.algospider.agent.terminal.runtime.TerminalDiagnosticKind
 import dev.algospider.agent.terminal.runtime.TerminalRuntime
 import dev.algospider.agent.terminal.runtime.TranscriptSearchMatch
 import dev.algospider.agent.terminal.view.TerminalView
 import dev.algospider.agent.terminal.view.TerminalViewClient
+import dev.algospider.agent.ui.components.RunModuleTargetDialog
 import dev.algospider.agent.ui.theme.LocalAntigravityColors
+import dev.algospider.agent.ui.theme.rememberWindowWidthDp
+import dev.algospider.agent.workspace.LocalStoragePaths
+import dev.algospider.agent.workspace.StorageTier
 import kotlin.math.roundToInt
 
 @Composable
@@ -108,6 +111,8 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
     val pendingSetupTask by coordinator.pendingSetupTask.collectAsState()
     val installedToolchains by runtime.installedToolchains.collectAsState()
     val shellDiagnostics by runtime.shellDiagnostics.collectAsState()
+    val failureDiagnosis by runtime.lastFailureDiagnosis.collectAsState()
+    val storageAccessGranted by runtime.storageAccessGranted.collectAsState()
     val failedShellCount = remember(shellDiagnostics) { shellDiagnostics.count { it.failed } }
 
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
@@ -129,9 +134,11 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
     var renameDraft by remember { mutableStateOf("") }
     var expandedServerId by remember { mutableStateOf<String?>(null) }
 
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    var fontScale by remember { mutableFloatStateOf(if (screenWidthDp >= 600) 12.5f else 9.5f) }
+    val windowWidthDp = rememberWindowWidthDp()
+    var fontScale by remember { mutableFloatStateOf(if (windowWidthDp >= 600.dp) 12.5f else 9.5f) }
     var appliedFontPx by remember { mutableIntStateOf(0) }
+    var appliedDarkTheme by remember { mutableStateOf<Boolean?>(null) }
+    var lastAttachedTabId by remember { mutableStateOf<String?>(null) }
 
     val client =
         remember(runtime) {
@@ -482,16 +489,12 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                                 },
                             )
                         }
-                        if (permissionSnap?.storageGranted == false) {
+                        if (permissionSnap?.storageGranted == false || !storageAccessGranted) {
                             DropdownMenuItem(
                                 text = { Text("Grant /sdcard Storage Access") },
                                 onClick = {
                                     showOverflowMenu = false
-                                    runCatching {
-                                        context.startActivity(
-                                            AndroidPermissionsManager.createAllFilesAccessIntent(context)
-                                        )
-                                    }
+                                    AndroidPermissionsManager.openAllFilesAccessSettings(context)
                                 },
                             )
                         }
@@ -552,13 +555,191 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                 }
             }
 
+            val privateRoot = remember(context) { context.filesDir?.parentFile?.absolutePath }
+            val activeWorkspaceTier =
+                remember(activeWorkspace.path, privateRoot) {
+                    LocalStoragePaths.classifyStorageTier(activeWorkspace.path, privateRoot)
+                }
+            val activeDiag = failureDiagnosis
+            if (activeDiag != null) {
+                val diagTint =
+                    when (activeDiag.kind) {
+                        TerminalDiagnosticKind.PHANTOM_PROCESS_KILLED,
+                        TerminalDiagnosticKind.CACHE_EVICTION_OR_SIGBUS,
+                        TerminalDiagnosticKind.RESTRICTED_ANDROID_DATA -> colors.error
+                        else -> colors.warning
+                    }
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(diagTint.copy(alpha = 0.12f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = activeDiag.title,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.foreground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = activeDiag.detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 11.sp,
+                            color = colors.secondaryForeground,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    when (activeDiag.kind) {
+                        TerminalDiagnosticKind.PHANTOM_PROCESS_KILLED -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = diagTint,
+                                onClick = {
+                                    AndroidPermissionsManager.launchIntentSafely(
+                                        context,
+                                        AndroidPermissionsManager.createDeveloperOptionsIntent(context),
+                                        AndroidPermissionsManager.createAppDetailsIntent(context),
+                                    )
+                                },
+                            ) {
+                                Text(
+                                    text = "Dev Options",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onAccent,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                        TerminalDiagnosticKind.STORAGE_PERMISSION_DENIED -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = diagTint,
+                                onClick = { AndroidPermissionsManager.openAllFilesAccessSettings(context) },
+                            ) {
+                                Text(
+                                    text = "Grant Access",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.canvas,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                            if (activeWorkspaceTier != StorageTier.APP_PRIVATE_POSIX) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = colors.card,
+                                    border = BorderStroke(1.dp, colors.border),
+                                    onClick = { coordinator.copySharedWorkspaceToNative(activeWorkspace) },
+                                ) {
+                                    Text(
+                                        text = "Copy POSIX",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.foreground,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                        TerminalDiagnosticKind.FUSE_NOEXEC,
+                        TerminalDiagnosticKind.FUSE_POSIX_UNSUPPORTED,
+                        TerminalDiagnosticKind.RESTRICTED_ANDROID_DATA -> {
+                            if (activeWorkspaceTier != StorageTier.APP_PRIVATE_POSIX) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = diagTint,
+                                    onClick = { coordinator.copySharedWorkspaceToNative(activeWorkspace) },
+                                ) {
+                                    Text(
+                                        text = "Copy to POSIX",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.canvas,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                        TerminalDiagnosticKind.CACHE_EVICTION_OR_SIGBUS -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = diagTint,
+                                onClick = { runtime.createTab() },
+                            ) {
+                                Text(
+                                    text = "New Shell",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onAccent,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = { runtime.clearFailureDiagnosis() }, modifier = Modifier.size(24.dp)) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "Dismiss diagnostic",
+                            tint = colors.mutedForeground,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            } else if (!storageAccessGranted && activeWorkspaceTier != StorageTier.APP_PRIVATE_POSIX) {
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(colors.warning.copy(alpha = 0.10f))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text =
+                            "Shared storage '${activeWorkspace.name}' requires All Files Access or copying to POSIX.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.foreground,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = colors.warning,
+                        onClick = { AndroidPermissionsManager.openAllFilesAccessSettings(context) },
+                    ) {
+                        Text(
+                            text = "Grant Access",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.canvas,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = colors.card,
+                        border = BorderStroke(1.dp, colors.border),
+                        onClick = { coordinator.copySharedWorkspaceToNative(activeWorkspace) },
+                    ) {
+                        Text(
+                            text = "Copy POSIX",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.foreground,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+
             // Row 2: High-Frequency Utilities (Mode Switch, Logs, Find, Paste, @terminal) + Active Telemetry
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
                         .background(colors.sidebarElevated)
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -591,27 +772,33 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                 }
                 if (activeTab != null && !activeTab.isRunning) {
                     Surface(
-                        shape = RoundedCornerShape(5.dp),
+                        shape = RoundedCornerShape(999.dp),
                         color = colors.accentMuted,
                         onClick = { runtime.restartTab(activeTab.id) },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(Icons.Outlined.Refresh, null, tint = colors.accent, modifier = Modifier.size(12.dp))
                             Text("Restart", style = MaterialTheme.typography.labelSmall, color = colors.accent)
                         }
                     }
                 }
-                Text(
-                    text = listOfNotNull(activeBackendLabel, activeTab?.ptsDevice).joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    color = colors.mutedForeground,
-                )
+                val compactBackend = activeBackendLabel.substringBefore(" (").ifBlank { activeBackendLabel }.take(24)
+                Surface(shape = RoundedCornerShape(999.dp), color = colors.card) {
+                    Text(
+                        text = listOfNotNull(compactBackend, activeTab?.ptsDevice).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = colors.secondaryForeground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
             }
         }
 
@@ -830,6 +1017,8 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                         isFocusableInTouchMode = true
                         runtime.attachTerminalView(this)
                         runtime.applyThemeToView(this, colors.isDark)
+                        appliedDarkTheme = colors.isDark
+                        lastAttachedTabId = activeTabId
                         post {
                             requestFocusFromTouch()
                             requestFocus()
@@ -843,8 +1032,14 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
                         appliedFontPx = targetPx
                         view.setTextSize(targetPx)
                     }
-                    runtime.applyThemeToView(view, colors.isDark)
-                    runtime.attachTerminalView(view)
+                    if (appliedDarkTheme != colors.isDark) {
+                        appliedDarkTheme = colors.isDark
+                        runtime.applyThemeToView(view, colors.isDark)
+                    }
+                    if (lastAttachedTabId != activeTabId || view.currentSession == null) {
+                        lastAttachedTabId = activeTabId
+                        runtime.attachTerminalView(view)
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -865,66 +1060,17 @@ fun TerminalWorkbench(coordinator: StudioCoordinator, isDesktopLayout: Boolean, 
 
     if (showRunModuleDialog) {
         val targets = remember(activeWorkspace.path) { coordinator.discoverRunnableModules() }
-        AlertDialog(
-            onDismissRequest = { showRunModuleDialog = false },
-            containerColor = colors.card,
-            title = { Text("Run Project / Module", color = colors.foreground) },
-            text = {
-                if (targets.isEmpty()) {
-                    Text(
-                        "No runnable module found in ${activeWorkspace.name}. Open a workspace with package.json, build.gradle.kts, Cargo.toml, go.mod, or scripts.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.secondaryForeground,
-                    )
-                } else {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-                    ) {
-                        targets.forEach { tgt ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = colors.sidebarElevated,
-                                border = BorderStroke(1.dp, colors.border),
-                                onClick = {
-                                    coordinator.runModuleTarget(tgt, isDesktopLayout)
-                                    showRunModuleDialog = false
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.PlayArrow,
-                                        null,
-                                        tint = colors.success,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            "${tgt.ecosystem.label} · ${tgt.title}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.foreground,
-                                        )
-                                        Text(
-                                            tgt.command,
-                                            fontFamily = FontFamily.Monospace,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.secondaryForeground,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        RunModuleTargetDialog(
+            title = "Run Project / Module",
+            targets = targets,
+            emptyMessage =
+                "No runnable module found in ${activeWorkspace.name}. Open a workspace with package.json, build.gradle.kts, Cargo.toml, go.mod, or scripts.",
+            showCommandLine = true,
+            onSelectTarget = { tgt ->
+                coordinator.runModuleTarget(tgt, isDesktopLayout)
+                showRunModuleDialog = false
             },
-            confirmButton = { TextButton(onClick = { showRunModuleDialog = false }) { Text("Close") } },
+            onDismiss = { showRunModuleDialog = false },
         )
     }
 
@@ -1027,15 +1173,14 @@ private fun UtilityChip(
 ) {
     val colors = LocalAntigravityColors.current
     Surface(
-        shape = RoundedCornerShape(5.dp),
+        shape = RoundedCornerShape(999.dp),
         color = if (active) colors.accentMuted else colors.card,
-        border = BorderStroke(1.dp, if (active) colors.accent else colors.border),
         onClick = onClick,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (icon != null) {
                 Icon(
@@ -1058,16 +1203,15 @@ private fun UtilityChip(
 private fun ShellModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = LocalAntigravityColors.current
     Surface(
-        shape = RoundedCornerShape(7.dp),
-        color = if (selected) colors.card else colors.sidebarElevated,
-        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) colors.accent else colors.card,
         onClick = onClick,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (selected) colors.foreground else colors.secondaryForeground,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            color = if (selected) colors.onAccent else colors.secondaryForeground,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
         )
     }
 }
@@ -1190,13 +1334,12 @@ private fun VirtualKeysStrip(
 private fun KeyCap(label: String, onClick: () -> Unit) {
     val colors = LocalAntigravityColors.current
     Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = colors.card,
-        border = BorderStroke(1.dp, colors.border),
+        shape = RoundedCornerShape(9.dp),
+        color = colors.sidebarElevated,
         onClick = onClick,
-        modifier = Modifier.widthIn(min = 36.dp),
+        modifier = Modifier.widthIn(min = 38.dp),
     ) {
-        Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
@@ -1210,18 +1353,13 @@ private fun KeyCap(label: String, onClick: () -> Unit) {
 @Composable
 private fun ModifierChip(label: String, active: Boolean, onClick: () -> Unit) {
     val colors = LocalAntigravityColors.current
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = if (active) colors.accent else colors.card,
-        border = BorderStroke(1.dp, if (active) colors.accent else colors.border),
-        onClick = onClick,
-    ) {
+    Surface(shape = RoundedCornerShape(9.dp), color = if (active) colors.accent else colors.card, onClick = onClick) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = if (active) colors.onAccent else colors.secondaryForeground,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
         )
     }
 }

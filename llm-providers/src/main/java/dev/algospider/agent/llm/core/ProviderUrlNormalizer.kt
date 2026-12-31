@@ -3,8 +3,21 @@ package dev.algospider.agent.llm.core
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+data class ParsedProviderModel(
+    val id: String,
+    val displayName: String,
+    val isFree: Boolean = false,
+    val supportsTools: Boolean? = null,
+    val supportsReasoning: Boolean? = null,
+    val supportsVision: Boolean? = null,
+    val supportsTextOutput: Boolean = true,
+)
 
 /**
  * Shared provider base-URL normalizer and defensive `/models` payload parser so pasted full endpoint URLs (e.g. NVIDIA
@@ -14,6 +27,59 @@ import kotlinx.serialization.json.jsonPrimitive
 object ProviderUrlNormalizer {
     private val endpointSuffixes =
         listOf("/chat/completions", "/responses", "/completions", "/messages", "/embeddings", "/models")
+    private val keylessHosts =
+        setOf("127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1", "10.0.2.2", "api.kilo.ai", "ai-gateway.kilo.ai")
+
+    fun isKeylessEndpoint(rawUrl: String): Boolean {
+        val clean = normalizeOpenAiBaseUrl(rawUrl)
+        val host = clean.toHttpUrlOrNull()?.host?.lowercase() ?: return false
+        return host in keylessHosts || host.endsWith(".local")
+    }
+
+    fun isFreeModelId(modelId: String): Boolean {
+        val lower = modelId.trim().lowercase()
+        return lower == "kilo-auto/free" ||
+            lower == "openrouter/free" ||
+            lower.endsWith(":free") ||
+            lower.endsWith("-free") ||
+            lower == "glm-4.7-flash" ||
+            lower == "glm-4.6v-flash" ||
+            lower == "glm-4.5-flash" ||
+            lower == "big-pickle"
+    }
+
+    fun isKiloEndpoint(rawUrl: String): Boolean {
+        val host = normalizeOpenAiBaseUrl(rawUrl).toHttpUrlOrNull()?.host?.lowercase() ?: return false
+        return host == "api.kilo.ai" || host == "ai-gateway.kilo.ai"
+    }
+
+    private val nonChatMarkers =
+        listOf(
+            "embed",
+            "retriever",
+            "rerank",
+            "nvclip",
+            "safety-guard",
+            "nemoguard",
+            "detector",
+            "synthetic",
+            "calibration",
+            "gliner",
+            "whisper",
+            "tts",
+            "asr",
+            "lyria",
+            "imagen",
+            "veo",
+            "music",
+            "wan-",
+            "kling",
+        )
+
+    fun isNonChatModelId(modelId: String): Boolean {
+        val low = modelId.lowercase()
+        return nonChatMarkers.any { it in low }
+    }
 
     fun normalizeOpenAiBaseUrl(rawUrl: String): String {
         var clean = rawUrl.trim().trimEnd('/')
@@ -89,7 +155,10 @@ object ProviderUrlNormalizer {
             .distinct()
     }
 
-    fun parseOpenAiOrOllamaModels(root: JsonElement): List<Pair<String, String>> {
+    fun parseOpenAiOrOllamaModels(root: JsonElement): List<Pair<String, String>> =
+        parseOpenAiOrOllamaModelDetails(root).map { it.id to it.displayName }
+
+    fun parseOpenAiOrOllamaModelDetails(root: JsonElement): List<ParsedProviderModel> {
         val entries: List<JsonElement> =
             when (root) {
                 is JsonArray -> root.toList()
@@ -100,7 +169,7 @@ object ProviderUrlNormalizer {
                 }
                 else -> emptyList()
             }
-        val out = LinkedHashMap<String, String>()
+        val out = LinkedHashMap<String, ParsedProviderModel>()
         for (el in entries) {
             val obj = el as? JsonObject ?: continue
             val id =
@@ -110,9 +179,48 @@ object ProviderUrlNormalizer {
             val display =
                 obj["display_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: obj["displayName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: id
-            out.putIfAbsent(id, display)
+            val pricingObj = obj["pricing"] as? JsonObject
+            val promptCost =
+                pricingObj?.get("prompt")?.jsonPrimitive?.let { it.doubleOrNull ?: it.contentOrNull?.toDoubleOrNull() }
+            val completionCost =
+                pricingObj?.get("completion")?.jsonPrimitive?.let {
+                    it.doubleOrNull ?: it.contentOrNull?.toDoubleOrNull()
+                }
+            val explicitFree = obj["isFree"]?.jsonPrimitive?.booleanOrNull == true
+            val zeroPricing = promptCost != null && completionCost != null && promptCost == 0.0 && completionCost == 0.0
+            val isFree = explicitFree || zeroPricing || isFreeModelId(id)
+
+            val supportedParams =
+                (obj["supported_parameters"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.lowercase() }
+            val supportsTools = supportedParams?.let { params -> "tools" in params || "tool_choice" in params }
+            val supportsReasoning =
+                supportedParams?.let { params -> "reasoning" in params || "include_reasoning" in params }
+            val inputMods =
+                ((obj["architecture"] as? JsonObject)?.get("input_modalities") as? JsonArray)?.mapNotNull {
+                    it.jsonPrimitive.contentOrNull?.lowercase()
+                }
+            val supportsVision = inputMods?.let { "image" in it }
+            val outputMods =
+                ((obj["architecture"] as? JsonObject)?.get("output_modalities") as? JsonArray)?.mapNotNull {
+                    it.jsonPrimitive.contentOrNull?.lowercase()
+                }
+            val supportsTextOutput = outputMods?.let { "text" in it } ?: true
+
+            out.putIfAbsent(
+                id,
+                ParsedProviderModel(
+                    id = id,
+                    displayName = display,
+                    isFree = isFree,
+                    supportsTools = supportsTools,
+                    supportsReasoning = supportsReasoning,
+                    supportsVision = supportsVision,
+                    supportsTextOutput = supportsTextOutput,
+                ),
+            )
         }
-        return out.entries.map { it.key to it.value }
+        return out.values.toList()
     }
 }

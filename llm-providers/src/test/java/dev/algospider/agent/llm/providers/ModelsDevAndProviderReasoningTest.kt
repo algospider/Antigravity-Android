@@ -3,11 +3,18 @@
 package dev.algospider.agent.llm.providers
 
 import com.google.common.truth.Truth.assertThat
+import dev.algospider.agent.llm.core.KeyCooldownTracker
 import dev.algospider.agent.llm.core.MessageRole
+import dev.algospider.agent.llm.core.PromptCachePolicy
+import dev.algospider.agent.llm.core.RateLimitHeaders
 import dev.algospider.agent.llm.core.ReasoningLevel
 import dev.algospider.agent.llm.core.TokenLimits
+import dev.algospider.agent.llm.models.InputSchema
+import dev.algospider.agent.llm.models.Tool
 import dev.algospider.agent.llm.models.UIMessage
 import dev.algospider.agent.llm.models.UIMessagePart
+import dev.algospider.agent.llm.models.encodeBase64
+import dev.algospider.agent.llm.providers.providers.ClaudeProvider
 import dev.algospider.agent.llm.providers.providers.GoogleProvider
 import dev.algospider.agent.llm.providers.providers.OpenAIProvider
 import dev.algospider.agent.llm.providers.registry.ModelRegistry
@@ -22,6 +29,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -560,5 +568,352 @@ class ModelsDevAndProviderReasoningTest {
             assertThat(tools[0].toolName).isEqualTo("read_file")
             assertThat(tools[0].input).isEqualTo("""{"file_path":"Main.kt"}""")
             assertThat(chunks.last().choices.first().finishReason).isEqualTo("stop")
+        }
+
+    @Test
+    fun `kilo keyless streaming handles processing keepalive reasoning and tool call deltas without auth`(): Unit =
+        runBlocking {
+            var capturedAuthHeader: String? = "unset"
+            var capturedBody: JsonObject? = null
+            val ssePayload =
+                listOf(
+                        ": KILO PROCESSING",
+                        "",
+                        """data: {"id":"k1","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Plan: inspect build"}}]}""",
+                        "",
+                        """data: {"id":"k1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_kilo_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"build"}}]}}]}""",
+                        "",
+                        """data: {"id":"k1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":".gradle.kts\"}"}}]},"finish_reason":"tool_calls"}]}""",
+                        "",
+                        """data: {"id":"k1","choices":[],"usage":{"prompt_tokens":22,"completion_tokens":14,"total_tokens":36}}""",
+                        "",
+                        "data: [DONE]",
+                        "",
+                    )
+                    .joinToString("\n")
+            val client =
+                OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        val req = chain.request()
+                        capturedAuthHeader = req.header("Authorization")
+                        val buf = Buffer()
+                        req.body?.writeTo(buf)
+                        capturedBody = json.parseToJsonElement(buf.readUtf8()).jsonObject
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(ssePayload.toResponseBody("text/event-stream".toMediaType()))
+                            .build()
+                    }
+                    .build()
+
+            val setting =
+                ProviderSetting.OpenAI(name = "Kilo Gateway", apiKey = "", baseUrl = "https://api.kilo.ai/api/gateway")
+            val chunks =
+                OpenAIProvider(client)
+                    .streamText(
+                        setting,
+                        listOf(UIMessage.user("inspect build.gradle.kts")),
+                        TextGenerationParams(
+                            model =
+                                Model(
+                                    modelId = "kilo-auto/free",
+                                    abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                                    isFree = true,
+                                ),
+                            reasoningLevel = ReasoningLevel.MEDIUM,
+                        ),
+                    )
+                    .toList()
+
+            assertThat(capturedAuthHeader).isNull()
+            assertThat(capturedBody?.get("reasoning")?.jsonObject?.get("effort")?.jsonPrimitive?.contentOrNull)
+                .isEqualTo("medium")
+
+            var assembled = UIMessage.assistant("")
+            chunks.forEach { assembled += it }
+            val reasoning = assembled.parts.filterIsInstance<UIMessagePart.Reasoning>()
+            val tools = assembled.parts.filterIsInstance<UIMessagePart.Tool>()
+            assertThat(reasoning.single().reasoning).isEqualTo("Plan: inspect build")
+            assertThat(tools.single().toolCallId).isEqualTo("call_kilo_1")
+            assertThat(tools.single().toolName).isEqualTo("read_file")
+            assertThat(tools.single().input).isEqualTo("""{"path":"build.gradle.kts"}""")
+        }
+
+    @Test
+    fun `responseApi merges custom and built-in tools emits prompt_cache_key and chatCompletions honors mid-stream retry`() =
+        runBlocking {
+            val (client, captured) =
+                capturingClient { url, _, attempt ->
+                    if (url.endsWith("/chat/completions") && attempt == 0) {
+                        Triple(
+                            200,
+                            "text/event-stream",
+                            "data: {\"error\":{\"message\":\"Extra inputs are not permitted: stream_options\"}}\n\n",
+                        )
+                    } else if (url.endsWith("/chat/completions")) {
+                        Triple(
+                            200,
+                            "text/event-stream",
+                            "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Retried OK\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                                "data: [DONE]\n\n",
+                        )
+                    } else {
+                        Triple(
+                            200,
+                            "text/event-stream",
+                            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n",
+                        )
+                    }
+                }
+            val provider = OpenAIProvider(client)
+            val customTool =
+                Tool(
+                    name = "read_file",
+                    description = "Read file",
+                    parameters = { InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap()), emptyList()) },
+                )
+
+            // Response API must keep both custom function tools and built-in web_search in one array +
+            // prompt_cache_key.
+            provider
+                .streamText(
+                    ProviderSetting.OpenAI(
+                        name = "OpenAI",
+                        apiKey = "sk-test",
+                        baseUrl = "https://api.openai.com/v1",
+                        useResponseApi = true,
+                    ),
+                    listOf(UIMessage.user("search")),
+                    TextGenerationParams(
+                        model =
+                            Model(
+                                modelId = "gpt-4.1",
+                                abilities = listOf(ModelAbility.TOOL),
+                                tools = setOf(BuiltInTools.Search),
+                            ),
+                        tools = listOf(customTool),
+                        promptCacheKey = "mission-42",
+                    ),
+                )
+                .toList()
+
+            val respPayload = captured.last().second!!
+            val respTools = respPayload["tools"]!!.jsonArray
+            assertThat(respTools).hasSize(2)
+            assertThat(respTools[0].jsonObject["type"]?.jsonPrimitive?.contentOrNull).isEqualTo("function")
+            assertThat(respTools[1].jsonObject["type"]?.jsonPrimitive?.contentOrNull).isEqualTo("web_search")
+            assertThat(respPayload["prompt_cache_key"]?.jsonPrimitive?.contentOrNull).isEqualTo("mission-42")
+
+            // ChatCompletions mid-stream compat retry should recover cleanly via SseStreamRunner.
+            val chatChunks =
+                provider
+                    .streamText(
+                        ProviderSetting.OpenAI(
+                            name = "OpenAI",
+                            apiKey = "sk-test",
+                            baseUrl = "https://api.openai.com/v1",
+                            useResponseApi = false,
+                        ),
+                        listOf(UIMessage.user("hi")),
+                        TextGenerationParams(model = Model(modelId = "gpt-4o")),
+                    )
+                    .toList()
+            assertThat(chatChunks.last().choices.first().delta!!.toText()).isEqualTo("Retried OK")
+        }
+
+    @Test
+    fun `rate limit headers prompt cache policy and file encoder handle cooldowns raw base64 and 4-slot cap`() =
+        runBlocking {
+            val headers =
+                Headers.Builder().add("retry-after-ms", "2200").add("x-ratelimit-remaining-requests", "0").build()
+            val info = RateLimitHeaders.parse(headers)
+            assertThat(info.retryAfterMs).isEqualTo(2_200L)
+            assertThat(info.remainingRequests).isEqualTo(0)
+
+            KeyCooldownTracker.clear()
+            KeyCooldownTracker.markCooldown("p1", "key-a", 10_000L, nowMs = 1_000L)
+            assertThat(KeyCooldownTracker.isCoolingDown("p1", "key-a", nowMs = 5_000L)).isTrue()
+            assertThat(KeyCooldownTracker.isCoolingDown("p1", "key-a", nowMs = 12_000L)).isFalse()
+
+            val sys = json.parseToJsonElement("""[{"type":"text","text":"sys"}]""").jsonArray
+            val tools = json.parseToJsonElement("""[{"name":"t1"}]""").jsonArray
+            val msgs =
+                json
+                    .parseToJsonElement(
+                        """[{"role":"user","content":[{"type":"text","text":"u1"}]},{"role":"assistant","content":[{"type":"text","text":"a1"}]},{"role":"user","content":[{"type":"text","text":"u2"}]}]"""
+                    )
+                    .jsonArray
+            val plan =
+                PromptCachePolicy.applyAnthropicBreakpoints(
+                    sys,
+                    tools,
+                    msgs,
+                    json.parseToJsonElement("""{"type":"ephemeral"}""").jsonObject,
+                )
+            assertThat(plan.usedBreakpoints).isAtMost(PromptCachePolicy.MAX_ANTHROPIC_BREAKPOINTS)
+
+            val rawBytes =
+                ByteArray(24) { it.toByte() }
+                    .apply {
+                        this[0] = 0xFF.toByte()
+                        this[1] = 0xD8.toByte()
+                    }
+            val rawB64 = java.util.Base64.getEncoder().encodeToString(rawBytes)
+            val enc = UIMessagePart.Image(url = rawB64).encodeBase64(withPrefix = true).getOrThrow()
+            assertThat(enc.base64).startsWith("data:image/jpeg;base64,")
+
+            val claudeProvider =
+                ClaudeProvider(capturingClient { _, _, _ -> Triple(200, "application/json", "{}") }.first)
+            assertThat(claudeProvider).isNotNull()
+            assertThat(ModelRegistry.resolveAbilitiesOrNull("black-forest-labs/flux-image")).isEmpty()
+        }
+
+    @Test
+    fun `chatCompletions sends tool_choice and parallel_tool_calls and falls back cleanly on 400 rejection`() =
+        runBlocking {
+            val (client, captured) =
+                capturingClient { _, _, attempt ->
+                    if (attempt == 0) {
+                        Triple(
+                            400,
+                            "application/json",
+                            """{"error":{"message":"Unrecognized field parallel_tool_calls"}}""",
+                        )
+                    } else {
+                        Triple(
+                            200,
+                            "application/json",
+                            """{"id":"c1","model":"x","choices":[{"index":0,"message":{"role":"assistant","content":"Clean"},"finish_reason":"stop"}]}""",
+                        )
+                    }
+                }
+            val tool =
+                Tool(
+                    name = "read_file",
+                    description = "Read",
+                    parameters = { InputSchema.Obj(kotlinx.serialization.json.JsonObject(emptyMap()), emptyList()) },
+                )
+            val result =
+                OpenAIProvider(client)
+                    .generateText(
+                        ProviderSetting.OpenAI(
+                            name = "OpenCode Zen",
+                            apiKey = "sk-test",
+                            baseUrl = "https://opencode.ai/zen/v1",
+                        ),
+                        listOf(UIMessage.user("inspect")),
+                        TextGenerationParams(
+                            model =
+                                Model(
+                                    modelId = "deepseek-v4",
+                                    abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                                ),
+                            tools = listOf(tool),
+                            reasoningLevel = ReasoningLevel.HIGH,
+                        ),
+                    )
+            assertThat(captured).hasSize(2)
+            val first = captured[0].second!!
+            assertThat(first["tool_choice"]?.jsonPrimitive?.contentOrNull).isEqualTo("auto")
+            assertThat(first["parallel_tool_calls"]!!.jsonPrimitive.boolean).isTrue()
+            assertThat(first["reasoning"]?.jsonObject?.get("effort")?.jsonPrimitive?.contentOrNull).isEqualTo("high")
+            val second = captured[1].second!!
+            assertThat(second["parallel_tool_calls"]).isNull()
+            assertThat(second["tool_choice"]).isNull()
+            assertThat(result.choices.single().message!!.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+                .isEqualTo("Clean")
+        }
+
+    @Test
+    fun `gpt5 plus and gpt6 omit temperature use max_completion_tokens responseApi compat retry and claude respects cache write flag`() =
+        runBlocking {
+            val (client, captured) =
+                capturingClient { url, body, _ ->
+                    if (url.endsWith("/responses") && body?.containsKey("text") == true) {
+                        Triple(400, "application/json", """{"error":{"message":"Unsupported parameter: verbosity"}}""")
+                    } else if (url.endsWith("/responses")) {
+                        Triple(
+                            200,
+                            "application/json",
+                            """{"id":"r1","model":"gpt-6.3-astra","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}""",
+                        )
+                    } else if (url.endsWith("/messages")) {
+                        Triple(
+                            200,
+                            "application/json",
+                            """{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Done"}],"stop_reason":"end_turn"}""",
+                        )
+                    } else {
+                        Triple(
+                            200,
+                            "application/json",
+                            """{"id":"c1","model":"gpt-5.2","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}""",
+                        )
+                    }
+                }
+            val openAi = OpenAIProvider(client)
+            openAi.generateText(
+                ProviderSetting.OpenAI(name = "OpenAI", apiKey = "sk-test", baseUrl = "https://api.openai.com/v1"),
+                listOf(UIMessage.user("check")),
+                TextGenerationParams(
+                    model = Model(modelId = "gpt-5.2", abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING)),
+                    temperature = 0.7f,
+                    topP = 0.9f,
+                    maxTokens = 4096,
+                    reasoningLevel = ReasoningLevel.MEDIUM,
+                ),
+            )
+            val gpt52Body = captured[0].second!!
+            assertThat(gpt52Body["temperature"]).isNull()
+            assertThat(gpt52Body["top_p"]).isNull()
+            assertThat(gpt52Body["max_completion_tokens"]?.jsonPrimitive?.int).isEqualTo(4096)
+            assertThat(gpt52Body["max_tokens"]).isNull()
+
+            val respOut =
+                openAi.generateText(
+                    ProviderSetting.OpenAI(
+                        name = "OpenAI",
+                        apiKey = "sk-test",
+                        baseUrl = "https://api.openai.com/v1",
+                        useResponseApi = true,
+                    ),
+                    listOf(UIMessage.user("ship")),
+                    TextGenerationParams(
+                        model =
+                            Model(
+                                modelId = "gpt-6.3-astra",
+                                abilities = listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                            ),
+                        temperature = 0.5f,
+                        reasoningLevel = ReasoningLevel.MEDIUM,
+                    ),
+                )
+            assertThat(captured[1].second!!["temperature"]).isNull()
+            assertThat(captured[1].second!!["text"]?.jsonObject?.get("verbosity")?.jsonPrimitive?.contentOrNull)
+                .isEqualTo("low")
+            assertThat(captured[2].second!!["text"]).isNull()
+            assertThat(respOut.choices.single().message!!.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+                .isEqualTo("OK")
+
+            val claude = ClaudeProvider(client)
+            claude.generateText(
+                ProviderSetting.Claude(name = "Claude", apiKey = "sk-ant-test", promptCaching = true),
+                listOf(
+                    UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text("sys"))),
+                    UIMessage.user("title"),
+                ),
+                TextGenerationParams(
+                    model = Model(modelId = "claude-sonnet-4-6", abilities = listOf(ModelAbility.TOOL)),
+                    allowPromptCacheWrite = false,
+                ),
+            )
+            val claudeSysBlock = captured[3].second!!["system"]!!.jsonArray[0].jsonObject
+            assertThat(claudeSysBlock["cache_control"]).isNull()
+            assertThat(ModelRegistry.MODEL_ABILITIES.getData("gpt-6.3-astra"))
+                .containsExactly(ModelAbility.TOOL, ModelAbility.REASONING)
+            assertThat(TokenLimits.outputTokenLimit("gpt-6.3-astra")).isEqualTo(100_000)
         }
 }

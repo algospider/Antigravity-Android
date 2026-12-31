@@ -1,8 +1,7 @@
 package dev.algospider.agent.kernel.tools
 
 /**
- * Exact Kotlin port of gemini-cli `omissionPlaceholderDetector.ts`: catches shorthand placeholders like `// rest of
- * methods ...`, `(unchanged code ...)`, etc.
+ * Catches shorthand omission placeholders like `// rest of methods ...`, `(unchanged code ...)`, etc.
  */
 object OmissionPlaceholderDetector {
     private val OMITTED_PREFIXES =

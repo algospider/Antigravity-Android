@@ -40,9 +40,15 @@ internal fun JsonObjectBuilder.strArrayProp(name: String, description: String) {
 
 internal fun String.truncateWithNotice(maxChars: Int = 40_000): String {
     if (length <= maxChars) return this
-    val head = take(maxChars / 2)
-    val tail = takeLast(maxChars / 3)
-    return "$head\n\n... [truncated ${length - head.length - tail.length} chars for context efficiency] ...\n\n$tail"
+    val halfBudget = (maxChars / 2).coerceAtLeast(1)
+    var head = take(halfBudget)
+    val headNl = head.lastIndexOf('\n')
+    if (headNl > halfBudget / 2) head = head.substring(0, headNl)
+    var tail = takeLast(halfBudget)
+    val tailNl = tail.indexOf('\n')
+    if (tailNl in 0 until (halfBudget / 2)) tail = tail.substring(tailNl + 1)
+    val omittedChars = (length - head.length - tail.length).coerceAtLeast(0)
+    return "$head\n\n... [$omittedChars chars truncated] ...\n\n$tail"
 }
 
 internal fun isBuildFileName(path: String): Boolean {

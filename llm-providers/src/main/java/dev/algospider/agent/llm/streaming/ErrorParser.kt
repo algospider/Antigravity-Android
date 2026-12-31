@@ -1,5 +1,6 @@
 package dev.algospider.agent.llm.streaming
 
+import dev.algospider.agent.llm.core.RateLimitHeaders
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -14,8 +15,14 @@ class HttpException(message: String) : RuntimeException(message)
 fun parseSseFailure(response: Response?, t: Throwable?): Throwable {
     val bodyRaw = runCatching { response?.body.stringSafe() }.getOrNull().orEmpty().trim()
     val statusCode = response?.code
+    val retryAfterMs = response?.headers?.let { RateLimitHeaders.parseRetryAfterMs(it) }
     val retryAfter = response?.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() }
-    val retryHint = retryAfter?.let { " (retry-after: $it)" }.orEmpty()
+    val retryHint =
+        when {
+            retryAfterMs != null && retryAfterMs > 0L -> " (retry-after-ms: $retryAfterMs)"
+            retryAfter != null -> " (retry-after: $retryAfter)"
+            else -> ""
+        }
 
     if (bodyRaw.isNotEmpty()) {
         val parsedMsg =

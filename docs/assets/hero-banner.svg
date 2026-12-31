@@ -57,9 +57,9 @@
   <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
     <rect x="180" y="68" width="178" height="26" rx="13" fill="#0EA5E9" fill-opacity="0.14" stroke="#38BDF8" stroke-opacity="0.45"/>
     <circle cx="196" cy="81" r="4" fill="#34D399"/>
-    <text x="208" y="85" fill="#7DD3FC" font-size="12" font-weight="600" letter-spacing="0.8">ANDROID IDE · v2.1.0</text>
+    <text x="208" y="85" fill="#7DD3FC" font-size="12" font-weight="600" letter-spacing="0.8">ANDROID IDE · v2.2.0</text>
 
-    <text x="180" y="138" fill="#F8FAFC" font-size="44" font-weight="800" letter-spacing="-0.8">Antigravity Studio</text>
+    <text x="180" y="138" fill="#F8FAFC" font-size="44" font-weight="800" letter-spacing="-0.8">Botix Studio</text>
     <text x="180" y="170" fill="#94A3B8" font-size="16.5" font-weight="400">Autonomous Kotlin agent IDE · Rust PTY + Ubuntu 24.04 · JGit &amp; Live Browser QA.</text>
   </g>
 
@@ -71,7 +71,7 @@
 
     <rect x="316" y="232" width="252" height="46" rx="12" fill="#0F172A" stroke="#1E293B"/>
     <circle cx="336" cy="255" r="4.5" fill="#818CF8"/>
-    <text x="350" y="259" fill="#E2E8F0">7 Modules · 6 Subagents</text>
+    <text x="350" y="259" fill="#E2E8F0">8 Modules · 6 Subagents</text>
 
     <rect x="584" y="232" width="318" height="46" rx="12" fill="#0F172A" stroke="#1E293B"/>
     <circle cx="604" cy="255" r="4.5" fill="#34D399"/>
