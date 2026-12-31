@@ -53,14 +53,26 @@ android {
     signingConfigs {
         create("release") {
             val ksPath =
-                System.getenv("ANTIGRAVITY_KEYSTORE_PATH")
-                    ?: "${System.getProperty("user.home")}/.android/antigravity-release.jks"
+                System.getenv("BOTIX_KEYSTORE_PATH")
+                    ?: System.getenv("ANTIGRAVITY_KEYSTORE_PATH")
+                    ?: "${System.getProperty("user.home")}/.android/botix-release.jks"
             val ksFile = file(ksPath)
             if (ksFile.exists()) {
                 storeFile = ksFile
-                storePassword = System.getenv("ANTIGRAVITY_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANTIGRAVITY_KEY_ALIAS") ?: "antigravity-release"
-                keyPassword = System.getenv("ANTIGRAVITY_KEY_PASSWORD") ?: ""
+                val storePw =
+                    System.getenv("BOTIX_KEYSTORE_PASSWORD")
+                        ?: System.getenv("ANTIGRAVITY_KEYSTORE_PASSWORD")
+                        ?: ""
+                val keyPw =
+                    System.getenv("BOTIX_KEY_PASSWORD")
+                        ?: System.getenv("ANTIGRAVITY_KEY_PASSWORD")
+                        ?: storePw
+                storePassword = storePw
+                keyAlias =
+                    System.getenv("BOTIX_KEY_ALIAS")
+                        ?: System.getenv("ANTIGRAVITY_KEY_ALIAS")
+                        ?: "botix-release"
+                keyPassword = keyPw
             }
         }
     }
