@@ -1,0 +1,12 @@
+Botix (Botix Studio) is an autonomous Android AI coding agent and mobile development workspace combining a Kotlin agent kernel, native Rust search/AST engines, JGit version control, an embedded WebView browser, and an unprivileged Ubuntu 24.04 PRoot Linux terminal.
+
+Features:
+- Autonomous AI Agent Kernel: Planning, Fast, and Autonomous execution modes, parallel read-only subagent fan-out, checkpoint rollback, context compaction with disk transcript archive, and inline post-edit verification.
+- Multi-Provider & Free Keyless AI: Supports free keyless Kilo Gateway models alongside Gemini, Claude, OpenAI, DeepSeek, Groq, OpenRouter, NVIDIA NIM, models.dev sync, and local Ollama or LM Studio servers.
+- Unprivileged Ubuntu 24.04 Terminal: Native Rust (rustix) PTY bridge and W^X-compliant proot-rs container with Python 3.12, Node.js compatibility, and one-tap installers (no root required).
+- Code Editor & Git Workbench: Monarch and Oniguruma syntax highlighting for 80+ languages, tree-sitter Bash AST safety scanner, unified patch application, and JGit diff/commit support.
+- Embedded Browser QA: Live NanoHTTPD workspace preview, DOM snapshot diffs, console/network diagnostics, Reader Mode, and multi-engine web research.
+
+Notes:
+- Ubuntu 24.04 rootfs packages and cloud model requests use internet access when triggered by the user.
+- Projects can run inside App-Private POSIX storage (via SAF import) or direct /sdcard storage.

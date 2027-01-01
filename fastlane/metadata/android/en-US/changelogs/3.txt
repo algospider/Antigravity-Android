@@ -1,0 +1,6 @@
+Botix v2.2.0:
+- Rebranded to Botix Studio with Graphite Iris dark/light themes
+- Added native Rust workspace engine (tree-sitter AST, search, Starlark rules)
+- Added Monarch & Oniguruma multi-language syntax highlighter (80+ languages)
+- Added embedded Browser QA omnibox, Reader Mode, and multi-engine research
+- Improved Ubuntu 24.04 PRoot stability and free keyless Kilo Gateway support
